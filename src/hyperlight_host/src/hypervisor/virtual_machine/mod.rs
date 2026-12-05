@@ -2,6 +2,7 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use std::fmt::Debug;
+use std::num::NonZeroU64;
 use std::sync::OnceLock;
 
 use tracing::{Span, instrument};
@@ -19,8 +20,6 @@ use crate::hypervisor::regs::{
 #[cfg(target_arch = "x86_64")]
 use crate::hypervisor::regs::{MsrEntry, is_resettable_msr};
 use crate::mem::memory_region::MemoryRegion;
-#[cfg(feature = "trace_guest")]
-use crate::sandbox::trace::TraceContext as SandboxTraceContext;
 
 /// Hypervisor.framework functionality (MacOS)
 #[cfg(hvf)]
@@ -435,6 +434,16 @@ pub enum UnmapMemoryError {
     Hypervisor(HypervisorError),
 }
 
+/// Error reading the guest counter rate
+#[derive(Debug, thiserror::Error)]
+pub enum CounterHzError {
+    #[cfg(target_arch = "x86_64")]
+    #[error("Hypervisor error: {0}")]
+    Hypervisor(HypervisorError),
+    #[error("The counter rate is zero")]
+    Zero,
+}
+
 /// Implementation-specific Hypervisor error
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum HypervisorError {
@@ -504,12 +513,29 @@ pub(crate) trait VirtualMachine: Debug + Send {
     ) -> std::result::Result<(), UnmapMemoryError>;
 
     /// Runs the vCPU until it exits.
-    /// Note: this function emits traces spans for guests
-    /// and the span setup is called right before the run virtual processor call of each hypervisor
-    fn run_vcpu(
-        &mut self,
-        #[cfg(feature = "trace_guest")] tc: &mut SandboxTraceContext,
-    ) -> std::result::Result<VmExit, RunVcpuError>;
+    fn run_vcpu(&mut self) -> std::result::Result<VmExit, RunVcpuError>;
+
+    /// Rate of the counter the guest reads for timestamps, the TSC on x86_64.
+    #[cfg(target_arch = "x86_64")]
+    fn counter_hz(&self) -> std::result::Result<NonZeroU64, CounterHzError>;
+    /// Rate of the counter the guest reads for timestamps, `CNTVCT_EL0` on
+    /// aarch64. The guest counter is offset from the host system counter and
+    /// runs at its rate.
+    #[cfg(target_arch = "aarch64")]
+    fn counter_hz(&self) -> std::result::Result<NonZeroU64, CounterHzError> {
+        let hz: u64;
+        // SAFETY: Reading `CNTFRQ_EL0` has no side effects. Linux, Windows
+        // and macOS let user mode read the virtual counter, which also
+        // permits this read.
+        unsafe {
+            core::arch::asm!(
+                "mrs {}, cntfrq_el0",
+                out(reg) hz,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        NonZeroU64::new(hz).ok_or(CounterHzError::Zero)
+    }
 
     /// Get regs
     #[allow(dead_code)]

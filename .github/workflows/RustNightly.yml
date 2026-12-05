@@ -100,11 +100,6 @@ jobs:
           RUST_LOG: debug
         run: just test-rust-crashdump ${{ matrix.config }}
 
-      - name: Run Rust Tracing tests
-        env:
-          RUST_LOG: debug
-        run: just test-rust-tracing ${{ matrix.config }}
-
   # Miri asks nothing of a runner beyond its architecture, so it runs once on a
   # hosted one rather than in every entry of the musl matrix.
   miri:

@@ -212,6 +212,11 @@ impl Mux {
         !self.send.is_empty() || !self.recv.is_empty()
     }
 
+    /// Whether stream records wait to be sent.
+    pub fn has_pending_records(&self) -> bool {
+        self.is_pending()
+    }
+
     /// The last STATUS the guest sent or the host received.
     pub fn status(&self) -> StatusFlags {
         self.status

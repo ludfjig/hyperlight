@@ -12,6 +12,7 @@ members = [
     "src/hyperlight_host",
     "src/hyperlight_guest_capi",
     "src/hyperlight_guest_tracing",
+    "src/hyperlight_otel",
     "src/hyperlight_testing",
     "fuzz",
     "src/hyperlight_guest_bin",

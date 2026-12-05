@@ -41,8 +41,8 @@ struct ScratchTopMetadata {
     g2h_queue_size: u64,
     /// Host-published GPA of the fixed transport arena.
     transport_arena_gpa: u64,
-    /// Pending guest log filter update.
-    guest_log_level: u64,
+    /// Pending guest tracing configuration update, a packed `GuestTracingConfig`.
+    guest_tracing_config: u64,
     /// Seed request for libc's pseudorandom number generator.
     libc_rng_seed: u64,
     /// Generation of the snapshot backing the sandbox.
@@ -83,8 +83,8 @@ pub const SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET: u64 =
     scratch_top_offset(offset_of!(ScratchTopMetadata, snapshot_generation));
 pub const SCRATCH_TOP_LIBC_RNG_SEED_OFFSET: u64 =
     scratch_top_offset(offset_of!(ScratchTopMetadata, libc_rng_seed));
-pub const SCRATCH_TOP_GUEST_LOG_LEVEL_OFFSET: u64 =
-    scratch_top_offset(offset_of!(ScratchTopMetadata, guest_log_level));
+pub const SCRATCH_TOP_GUEST_TRACING_CONFIG_OFFSET: u64 =
+    scratch_top_offset(offset_of!(ScratchTopMetadata, guest_tracing_config));
 pub const SCRATCH_TOP_EXN_STACK_OFFSET: u64 = size_of::<ScratchTopMetadata>() as u64;
 
 const _: () = {
@@ -97,7 +97,7 @@ const _: () = {
     assert!(SCRATCH_TOP_SNAPSHOT_PT_GPA_BASE_OFFSET == 0x18);
     assert!(SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET == 0x20);
     assert!(SCRATCH_TOP_LIBC_RNG_SEED_OFFSET == 0x28);
-    assert!(SCRATCH_TOP_GUEST_LOG_LEVEL_OFFSET == 0x30);
+    assert!(SCRATCH_TOP_GUEST_TRACING_CONFIG_OFFSET == 0x30);
     assert!(SCRATCH_TOP_TRANSPORT_ARENA_GPA_OFFSET == 0x38);
     assert!(SCRATCH_TOP_G2H_QUEUE_SIZE_OFFSET == 0x40);
     assert!(SCRATCH_TOP_G2H_POOL_PAGES_OFFSET == 0x48);

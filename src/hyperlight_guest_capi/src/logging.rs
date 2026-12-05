@@ -16,7 +16,7 @@ pub extern "C" fn hl_log(
 
         log::logger().log(
             &log::RecordBuilder::new()
-                .args(format_args!("{}: {}", level, message))
+                .args(format_args!("{message}"))
                 .level(level)
                 .line(Some(line as u32))
                 .file(Some(&file))

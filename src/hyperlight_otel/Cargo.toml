@@ -1,0 +1,29 @@
+[package]
+name = "hyperlight-otel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = """
+Exports Hyperlight guest spans and events to OpenTelemetry with mapped guest times.
+"""
+
+[dependencies]
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+serde_json = "1.0.154"
+tracing-core = { version = "0.1.36", default-features = false, features = ["std"] }
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
+
+[dev-dependencies]
+hyperlight-host = { workspace = true, default-features = true }
+hyperlight-testing = { workspace = true }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing", "trace"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "registry", "std"] }
+
+[lints]
+workspace = true

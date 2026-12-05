@@ -35,12 +35,9 @@ page_size = "0.6.0"
 termcolor = "1.2.0"
 bitflags = "2.13.0"
 log = "0.4.32"
-opentelemetry = { version = "0.33.1", optional = true }
 tracing = { version = "0.1.44", features = ["log"] }
 tracing-core = "0.1.36"
-tracing-opentelemetry = { version = "0.34.0", optional = true }
 hyperlight-common = { workspace = true, default-features = true, features = [ "std" ] }
-hyperlight-guest-tracing = { workspace = true, default-features = true, optional = true }
 crossbeam-channel = "0.5.15"
 thiserror = "2.0.18"
 jiff = { version = "1.0", optional = true }
@@ -92,10 +89,10 @@ crossbeam-queue = "0.3.12"
 tracing-serde = "0.2.0"
 serial_test = "4.0.1"
 hyperlight-testing = { workspace = true }
-env_logger = "0.11.10"
 tracing-forest = { version = "0.3.1", features = ["uuid", "smallvec", "serde", "env-filter"] }
 tracing = "0.1.44"
 tracing-subscriber = {version = "0.3.23", features = ["std", "env-filter"]}
+hyperlight-otel = { path = "../hyperlight_otel" }
 tracing-opentelemetry = "0.34.0"
 opentelemetry = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "grpc-tonic"] }
@@ -131,8 +128,7 @@ streams = ["hyperlight-common/streams"]
 function_call_metrics = []
 # Dumps the VM state to a file on unexpected errors or crashes. The path of the file will be printed on stdout and logged.
 crashdump = ["dep:jiff", "dep:elfcore"]
-trace_guest = ["dep:opentelemetry", "dep:tracing-opentelemetry", "dep:hyperlight-guest-tracing", "hyperlight-common/trace_guest"]
-mem_profile = [ "trace_guest", "dep:framehop", "dep:fallible-iterator", "hyperlight-common/mem_profile" ]
+mem_profile = [ "dep:framehop", "dep:fallible-iterator", "hyperlight-common/mem_profile" ]
 kvm = ["dep:kvm-bindings", "dep:kvm-ioctls"]
 mshv3 = ["dep:mshv-bindings", "dep:mshv-ioctls"]
 hvf = []

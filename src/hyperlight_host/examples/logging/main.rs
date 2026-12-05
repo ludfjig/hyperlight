@@ -6,17 +6,18 @@ use std::sync::{Arc, Barrier};
 
 use hyperlight_host::{Result, SandboxBuilder};
 use hyperlight_testing::simple_guest_as_pathbuf;
+use tracing::level_filters::LevelFilter;
 
 fn fn_writer(_msg: String) -> Result<i32> {
     Ok(0)
 }
 
-// This example demonstrates how to use the env_logger crate to emit log messages from hyperlight. As no tracing subscriber is set up any trace events that are created
-// by Hyperlight will also be emitted as log messages.
+// This example demonstrates how to print Hyperlight's host and guest log messages with the
+// tracing-subscriber `fmt` subscriber.
 
 fn main() -> Result<()> {
-    env_logger::builder()
-        .parse_filters("none,hyperlight=info")
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("hyperlight=info"))
         .init();
     // Get the path to a simple guest binary.
     let hyperlight_guest_path = simple_guest_as_pathbuf();
@@ -27,6 +28,7 @@ fn main() -> Result<()> {
             // Create a new sandbox.
             let mut multiuse_sandbox = SandboxBuilder::from_file(path)
                 .host_print(fn_writer)
+                .guest_tracing_level(LevelFilter::INFO)
                 .build()?;
 
             // Call a guest function 5 times to generate some log entries.
@@ -53,7 +55,9 @@ fn main() -> Result<()> {
     }
 
     // Create a new sandbox.
-    let mut multiuse_sandbox = SandboxBuilder::from_file(hyperlight_guest_path.clone()).build()?;
+    let mut multiuse_sandbox = SandboxBuilder::from_file(hyperlight_guest_path.clone())
+        .guest_tracing_level(LevelFilter::INFO)
+        .build()?;
     let interrupt_handle = multiuse_sandbox.interrupt_handle();
     let barrier = Arc::new(Barrier::new(2));
     let barrier2 = barrier.clone();

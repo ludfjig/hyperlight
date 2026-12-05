@@ -132,7 +132,6 @@ impl VirtualMachine for KvmVm {
 
     fn run_vcpu(
         &mut self,
-        #[cfg(feature = "trace_guest")] tc: &mut SandboxTraceContext,
     ) -> std::result::Result<
         crate::hypervisor::virtual_machine::VmExit,
         crate::hypervisor::virtual_machine::RunVcpuError,

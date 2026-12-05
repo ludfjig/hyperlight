@@ -520,7 +520,7 @@ fn retained_buffers_benchmark(c: &mut Criterion) {
 
     let new_sandbox = || {
         SandboxBuilder::from_file(simple_guest_as_pathbuf())
-            .guest_log_level(tracing_core::LevelFilter::OFF)
+            .guest_tracing_level(tracing_core::LevelFilter::OFF)
             .host_functions(host_funcs())
             .build()
             .unwrap()

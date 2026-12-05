@@ -14,10 +14,14 @@ extern crate alloc;
 pub mod component;
 
 pub mod flatbuffer_wrappers;
+
+/// cbindgen:ignore
+pub mod trace;
+
 // cbindgen:ignore
 pub mod layout;
 
-// cbindgen:ignore
+/// cbindgen:ignore
 pub mod log_level;
 
 /// cbindgen:ignore

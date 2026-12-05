@@ -86,9 +86,6 @@ pub(crate) mod signal_handlers;
 pub mod stream {
     pub use hyperlight_common::stream::{StreamError, StreamReader, StreamWriter, new};
 }
-/// Utilities for testing including interacting with `simpleguest` testing guest binary
-#[cfg(test)]
-pub(crate) mod testing;
 
 /// The re-export for the `HyperlightError` type
 pub use error::HyperlightError;
@@ -116,6 +113,10 @@ pub use sandbox::builder::SandboxBuilder;
 pub use sandbox::host_funcs::HostFunctions;
 /// The re-export for the `GuestBinary` type
 pub use sandbox::uninitialized::GuestBinary;
+/// Targets of guest tracing events.
+pub use sandbox::{
+    GUEST_CALL_END_TARGET, GUEST_EVENT_TARGET, GUEST_SPAN_TARGET, GuestTracingDelivery,
+};
 
 /// Unstable, internal API surface exposed solely for Hyperlight's own
 /// integration tests. Not part of the public API: anything here may
@@ -140,6 +141,12 @@ pub mod __private {
     /// goldens do not cover it. See the snapshot golden tests.
     pub fn host_cpu_vendor_golden_tag() -> Option<&'static str> {
         crate::sandbox::snapshot::host_cpu_vendor_golden_tag()
+    }
+
+    /// Decodes and emits guest tracing batches as one guest call.
+    #[cfg(feature = "fuzzing")]
+    pub fn handle_guest_tracing(batches: &[&[u8]]) {
+        crate::sandbox::trace::handle_batches(batches);
     }
 }
 

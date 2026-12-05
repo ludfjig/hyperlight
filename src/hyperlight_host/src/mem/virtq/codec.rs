@@ -7,13 +7,13 @@ use anyhow::{Context, bail};
 use hyperlight_common::flatbuffer_wrappers::ExternalValueSource;
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
-use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::stream::Mux;
 use hyperlight_common::transport::{EncodedMessage, MsgHeader, MsgKind};
 use hyperlight_common::virtq::{RecvChain, ReplyChain, WritableChain};
 
 use super::G2hConsumer;
 use super::mem::HostMemOps;
+use crate::sandbox::trace::CallTrace;
 
 /// One received G2H message with a validated header.
 ///
@@ -50,6 +50,10 @@ impl RecvMessage {
         self.header.cid
     }
 
+    pub(crate) fn control_len(&self) -> usize {
+        self.header.control_len as usize
+    }
+
     /// Decode a host function call, accepting the readers it moves through `mux`.
     pub(crate) fn decode_call(&mut self, mux: &mut Mux) -> anyhow::Result<FunctionCall> {
         let control = self.read_control()?;
@@ -62,11 +66,11 @@ impl RecvMessage {
         FunctionCallResult::decode(&control, &mut self.chain, mux)
     }
 
-    /// Logs carry no external values.
-    pub(crate) fn decode_log(&mut self) -> anyhow::Result<GuestLogData> {
+    /// Guest tracing output batches carry no external values.
+    pub(crate) fn read_tracing(&mut self) -> anyhow::Result<Vec<u8>> {
         let control = self.read_control()?;
         self.chain.finish()?;
-        GuestLogData::try_from(control.as_slice())
+        Ok(control)
     }
 
     /// Apply a Stream message's records and DATA to `mux`.
@@ -89,16 +93,21 @@ impl RecvMessage {
     }
 }
 
-/// Process one G2H `Log` or `Stream` message and complete its chain.
+/// Process one G2H `Tracing` or `Stream` message and complete its chain.
 pub(crate) fn recv_one_way(
     consumer: &mut G2hConsumer,
     mux: &mut Mux,
+    output: Option<&mut CallTrace>,
     mut message: RecvMessage,
     reply: ReplyChain<HostMemOps>,
 ) -> anyhow::Result<()> {
     let kind = message.kind();
 
-    if !matches!(kind, MsgKind::Log | MsgKind::Stream) {
+    if kind == MsgKind::Tracing {
+        return super::consume_tracing(consumer, message, reply, output);
+    }
+
+    if kind != MsgKind::Stream {
         bail!("Unexpected G2H {kind:?} message");
     }
 
@@ -110,22 +119,13 @@ pub(crate) fn recv_one_way(
         bail!("G2H {kind:?} message has writable buffers");
     }
 
-    let log = if kind == MsgKind::Log {
-        Some(message.decode_log().context("Invalid G2H log")?)
-    } else {
-        message
-            .recv_records(mux)
-            .context("Invalid G2H stream message")?;
-        None
-    };
+    message
+        .recv_records(mux)
+        .context("Invalid G2H stream message")?;
 
     consumer
         .complete(message.into_chain(), reply)
         .context("Failed to complete G2H message")?;
-
-    if let Some(log) = log {
-        crate::sandbox::outb::emit_guest_log(&log);
-    }
 
     Ok(())
 }
@@ -233,7 +233,9 @@ mod tests {
         let cases = [
             (MsgKind::Request, 0, false, "Unexpected"),
             (MsgKind::Stream, 1, false, "correlation ID"),
-            (MsgKind::Log, 0, true, "writable buffers"),
+            (MsgKind::Stream, 0, true, "writable buffers"),
+            (MsgKind::Tracing, 1, false, "nonzero correlation ID"),
+            (MsgKind::Tracing, 0, true, "writable response buffers"),
         ];
 
         for (kind, cid, writable, expected) in cases {
@@ -260,7 +262,7 @@ mod tests {
             let message = RecvMessage::new(request).unwrap();
             let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
 
-            let error = recv_one_way(&mut consumer, &mut mux, message, reply).unwrap_err();
+            let error = recv_one_way(&mut consumer, &mut mux, None, message, reply).unwrap_err();
             assert!(error.to_string().contains(expected), "{kind:?}: {error:#}");
         }
     }

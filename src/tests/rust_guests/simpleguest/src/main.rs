@@ -28,7 +28,6 @@ use hyperlight_common::flatbuffer_wrappers::function_types::{
     Bytes, ParameterType, ParameterValue, ReturnType, ReturnValue,
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-use hyperlight_common::flatbuffer_wrappers::guest_log_level::LogLevel;
 use hyperlight_common::log_level::GuestLogFilter;
 use hyperlight_common::vmem::{BasicMapping, MappingKind, PAGE_SIZE};
 use hyperlight_guest::error::{HyperlightGuestError, Result};
@@ -40,7 +39,7 @@ use hyperlight_guest_bin::guest_function::definition::{GuestFunc, GuestFunctionD
 use hyperlight_guest_bin::guest_function::register::register_function;
 use hyperlight_guest_bin::host_comm::{call_host_function, print_output_with_host_print};
 use hyperlight_guest_bin::memory::malloc;
-use hyperlight_guest_bin::{guest_function, guest_logger, host_function};
+use hyperlight_guest_bin::{guest_function, host_function};
 // `log` is intentionally kept here: the LogMessage guest function exercises the
 // guest-side `log` crate path to verify that guests using `log` are still supported.
 use log::LevelFilter;
@@ -593,6 +592,20 @@ fn stream_then_wait(data: Vec<u8>) -> StreamReader<u8> {
     })
 }
 
+/// Stream `data` in 1 KiB writes, logging each inside one span that the
+/// producer keeps across turns.
+#[guest_function("LoggedStream")]
+fn logged_stream(data: Vec<u8>) -> StreamReader<u8> {
+    stream::produce(async move |writer| {
+        let span = tracing::info_span!("producer");
+        for chunk in data.chunks(1024) {
+            span.in_scope(|| log::info!("chunk"));
+            writer.write_all(chunk).await?;
+        }
+        Ok::<_, StreamError>(())
+    })
+}
+
 #[guest_function("LiveProducers")]
 fn live_producers() -> u32 {
     LIVE_PRODUCERS.load(Ordering::Relaxed)
@@ -759,6 +772,12 @@ fn round_trip_host_vec_bytes(v: Vec<u8>) -> Result<Vec<u8>> {
     host_echo_vec_bytes(v)
 }
 
+#[guest_function("LogThenRoundTripHostVecBytes")]
+fn log_then_round_trip_host_vec_bytes(v: Vec<u8>) -> Result<Vec<u8>> {
+    log::info!("log before host call");
+    host_echo_vec_bytes(v)
+}
+
 #[guest_function("RoundTripHostByteChunks")]
 fn round_trip_host_byte_chunks(v: Vec<Bytes>) -> Result<Vec<Bytes>> {
     let chunks = host_echo_byte_chunks(v)?;
@@ -776,9 +795,22 @@ fn round_trip_host_noop() -> Result<()> {
     host_noop()
 }
 
+#[guest_function("LogThenEchoBytes")]
+fn log_then_echo_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    log::info!("log before result {}", "x".repeat(500));
+    bytes
+}
+
 #[guest_function("LogThenHostNoOp")]
 fn log_then_host_noop() -> Result<()> {
     log::info!("log before host call");
+    host_noop()
+}
+
+/// Calls `HostNoOp` inside the span `timed`, then once more after it closes.
+#[guest_function("SpanAroundHostNoOp")]
+fn span_around_host_noop() -> Result<()> {
+    tracing::info_span!("timed").in_scope(host_noop)?;
     host_noop()
 }
 
@@ -789,6 +821,12 @@ fn alloc_and_write_pattern(len: u64) {
     let v: Vec<u8> = (0..len as usize).map(|i| (i & 0xff) as u8).collect();
     // SAFETY: the guest is single threaded, so the static has no concurrent access.
     unsafe { HEAP_PATTERN = Some(v) };
+}
+
+#[guest_function("LogThenReadPattern")]
+fn log_then_read_pattern() -> Vec<u8> {
+    log::info!("before pattern");
+    read_pattern()
 }
 
 #[guest_function("ReadPattern")]
@@ -834,6 +872,20 @@ fn spin() {
     loop {
         // Keep the CPU 100% busy forever
     }
+}
+
+/// Publishes one log line without a VM exit, then spins until the host
+/// cancels the call.
+#[expect(
+    clippy::empty_loop,
+    reason = "This function is used to keep the CPU busy"
+)]
+#[guest_function("LogDeferredThenSpin")]
+fn log_deferred_then_spin() {
+    let _span = tracing::info_span!("spinning").entered();
+    log::info!("published before spin");
+    hyperlight_guest_tracing::flush_deferred();
+    loop {}
 }
 
 /// Spins the CPU for approximately the specified number of milliseconds
@@ -969,6 +1021,31 @@ fn log_message(message: String, level: i32) {
 fn log_message_n(count: i32) {
     for i in 0..count {
         log::info!("log entry {}", i);
+    }
+}
+
+#[guest_function("LogFieldOnly")]
+fn log_field_only() {
+    tracing::info!(answer = 42);
+}
+
+#[guest_function("OpenSpansN")]
+fn open_spans_n(count: u32) {
+    for _ in 0..count {
+        let _span = tracing::trace_span!("sibling").entered();
+    }
+}
+
+/// Logs inside a span, then fails: 0 panics, 1 aborts, 2 raises an
+/// unhandled exception.
+#[guest_function("LogThenFail")]
+fn log_then_fail(kind: i32) {
+    let _span = tracing::info_span!("failing").entered();
+    log::info!("logged before failure");
+    match kind {
+        0 => panic!("failing on purpose"),
+        1 => abort_with_code(&[ErrorCode::GuestError as u8]),
+        _ => trigger_exception(),
     }
 }
 
@@ -1883,25 +1960,6 @@ fn guest_function4() -> Result<()> {
     host_method_4("Hello from GuestFunction4".to_string())
 }
 
-#[guest_function("LogMessageWithSource")]
-fn guest_log_message(message: String, source: String, level: i32) -> i32 {
-    let mut log_level = level;
-    if !(0..=6).contains(&log_level) {
-        log_level = 0;
-    }
-
-    guest_logger::log_message(
-        LogLevel::from(log_level as u8),
-        &message,
-        &source,
-        "guest_log_message",
-        file!(),
-        line!(),
-    );
-
-    message.len() as i32
-}
-
 #[guest_function("CallErrorMethod")]
 fn call_error_method(message: String) -> Result<i32> {
     #[host_function("ErrorMethod")]
@@ -1981,14 +2039,7 @@ fn dispatch(function_call: FunctionCall) -> Result<ReturnValue> {
 
     let message = "Hi this is a log message that will overwrite the shared buffer if the stack is not working correctly";
 
-    guest_logger::log_message(
-        LogLevel::Information,
-        message,
-        "source",
-        "caller",
-        "file",
-        1,
-    );
+    log::info!("{message}");
 
     let result = call_host_function::<i32>(
         "HostPrint",

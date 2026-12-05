@@ -178,15 +178,6 @@ pub(super) enum WireResult<'a> {
     },
 }
 
-/// Write `value` as control data into `buffer`.
-pub(super) fn encode_value<'b, T: Serialize>(
-    value: &T,
-    buffer: &'b mut Vec<u8>,
-) -> Result<&'b [u8]> {
-    encode_capped(value, buffer, usize::MAX)?;
-    Ok(buffer.as_slice())
-}
-
 /// Write `value` as control data of at most `cap` bytes into `buffer`.
 ///
 /// Measures the encoded size first so `buffer` grows at most once. A reused buffer keeps its
@@ -228,9 +219,8 @@ mod tests {
     #[test]
     fn decoding_rejects_truncated_and_trailing_bytes() {
         let mut buffer = Vec::new();
-        let encoded = encode_value(&WireValue::String("text"), &mut buffer)
-            .unwrap()
-            .to_vec();
+        encode_capped(&WireValue::String("text"), &mut buffer, usize::MAX).unwrap();
+        let encoded = buffer;
         assert_eq!(
             decode_value::<WireValue>(&encoded).unwrap(),
             WireValue::String("text")

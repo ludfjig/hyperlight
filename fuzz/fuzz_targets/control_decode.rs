@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-//! Decodes arbitrary function calls, results and logs from untrusted control
-//! data and external bytes. Calls and results accept their readers into one
-//! host Mux.
+//! Decodes arbitrary function calls, results and guest tracing output from untrusted
+//! control data and external bytes. Calls and results accept their readers
+//! into one host Mux.
 
 #![no_main]
 
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::{Bytes, FunctionCallResult};
-use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
+use hyperlight_common::trace::decode_records;
 use hyperlight_common::virtq::Segments;
 use libfuzzer_sys::fuzz_target;
 
@@ -29,5 +29,5 @@ fuzz_target!(|data: &[u8]| {
     let mut source = Segments::single(Bytes::copy_from_slice(external));
     let _ = FunctionCallResult::decode(control, &mut source, &mut mux);
 
-    let _ = GuestLogData::try_from(control);
+    for _ in decode_records(control) {}
 });

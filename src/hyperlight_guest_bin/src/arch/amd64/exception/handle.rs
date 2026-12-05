@@ -269,6 +269,7 @@ pub(crate) extern "C" fn hl_exception_handler(
     }
 
     // Otherwise, abort due to unexpected exception
+    hyperlight_guest_tracing::flush_on_abort();
     let saved_rip = unsafe { (&raw const (*exn_info).rip).read_volatile() };
     let error_code = unsafe { (&raw const (*exn_info).error_code).read_volatile() };
     let bytes_at_rip = unsafe { (saved_rip as *const [u8; 8]).read_volatile() };

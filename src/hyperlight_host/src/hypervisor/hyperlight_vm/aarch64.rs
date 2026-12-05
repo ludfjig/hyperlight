@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use hyperlight_common::trace::GuestTracingConfig;
+
 use super::{
     AccessPageTableError, CreateHyperlightVmError, DispatchGuestCallError, HyperlightVm,
     InitializeError,
@@ -18,7 +20,6 @@ use crate::hypervisor::LinuxInterruptHandle;
 use crate::hypervisor::WindowsInterruptHandle;
 #[cfg(gdb)]
 use crate::hypervisor::gdb::{DebugCommChannel, DebugMsg, DebugResponse};
-use crate::hypervisor::hyperlight_vm::get_guest_log_filter;
 use crate::hypervisor::regs::{CommonRegisters, CommonSpecialRegisters};
 #[cfg(hvf)]
 use crate::hypervisor::virtual_machine::hvf::HvfVm;
@@ -105,6 +106,7 @@ impl HyperlightVm {
 
             vm_can_reset_vcpu,
             pending_tlb_flush: false,
+            counter_hz: std::cell::OnceCell::new(),
         };
         ret.update_snapshot_mapping(snapshot_mem)?;
         ret.update_scratch_mapping(scratch_mem)?;
@@ -116,7 +118,7 @@ impl HyperlightVm {
         seed: u64,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
         host_funcs: &Arc<std::sync::Mutex<FunctionRegistry>>,
-        guest_max_log_level: Option<tracing_core::LevelFilter>,
+        tracing_config: GuestTracingConfig,
     ) -> Result<(), InitializeError> {
         let NextAction::Initialise(initialise) = self.next_action else {
             return Ok(());
@@ -124,7 +126,7 @@ impl HyperlightVm {
         let mut x: [u64; 31] = [0; 31];
         x[0] = seed;
         x[1] = self.page_size as u64;
-        x[2] = get_guest_log_filter(guest_max_log_level);
+        x[2] = u64::from(tracing_config);
         let regs = CommonRegisters {
             pc: initialise,
             sp: self.rsp_gva,

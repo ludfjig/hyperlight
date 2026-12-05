@@ -23,6 +23,10 @@ pub fn call_host_function<T>(
 where
     T: TryFrom<ReturnValue>,
 {
+    // The host emits guest tracing output before it runs the host function. The
+    // transport makes the host read it early when the reply needs the queue.
+    hyperlight_guest_tracing::flush_deferred();
+
     let val =
         transport::with_ctx(|ctx| ctx.call_host_function(function_name, parameters, return_type))?;
 

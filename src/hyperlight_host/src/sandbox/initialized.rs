@@ -20,10 +20,12 @@ use hyperlight_common::flatbuffer_wrappers::function_types::{
     ParameterValue, ReturnType, ReturnValue,
 };
 use hyperlight_common::stream::StatusFlags;
+use hyperlight_common::trace::GuestTracingConfig;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
 
 use super::Callable;
+use super::config::GuestTracingDelivery;
 use super::file_mapping::prepare_file_cow;
 use super::host_funcs::FunctionRegistry;
 use super::snapshot::{Snapshot, SnapshotOptions};
@@ -110,10 +112,12 @@ pub struct Sandbox {
     /// Given (snapshot_mem, scratch_mem, cr3), returns a list of root GPAs.
     /// If not set, only CR3 is used as the single root.
     pt_root_finder: Option<PtRootFinder>,
-    /// Configuration for [`recreate()`](Self::recreate). [`log_level()`](Self::log_level)
-    /// updates its guest log level.
+    /// Configuration for [`recreate()`](Self::recreate). The guest tracing output
+    /// setters update it.
     #[allow(deprecated)]
     config: crate::sandbox::SandboxConfiguration,
+    /// Guest tracing configuration the guest holds. `None` when unknown.
+    sent_tracing_config: Option<GuestTracingConfig>,
 }
 
 /// Deprecated name for [`Sandbox`].
@@ -214,6 +218,9 @@ impl Sandbox {
     /// This function is not equivalent to doing an `evolve` from uninitialized
     /// to initialized, and is purposely not exposed publicly outside the crate
     /// (as a `From` implementation would be)
+    ///
+    /// `sent_tracing_config` is the guest tracing configuration that
+    /// initialization gave the guest, if any.
     #[allow(deprecated)]
     #[instrument(skip_all, parent = Span::current(), level = "Trace")]
     pub(super) fn from_uninit(
@@ -221,6 +228,7 @@ impl Sandbox {
         mgr: SandboxMemoryManager<HostSharedMemory>,
         vm: HyperlightVm,
         config: crate::sandbox::SandboxConfiguration,
+        sent_tracing_config: Option<GuestTracingConfig>,
     ) -> Sandbox {
         Self {
             status: SandboxStatus::Ready,
@@ -232,16 +240,27 @@ impl Sandbox {
             snapshot: None,
             pt_root_finder: None,
             config,
+            sent_tracing_config,
         }
     }
 
-    /// Sets the maximum log level used by future guest calls.
+    /// Sets the most verbose guest events and spans sent by future guest
+    /// calls. `OFF` turns guest tracing output off.
     ///
     /// The setting is reapplied after restoring a snapshot.
-    pub fn log_level(&mut self, log_level: LevelFilter) -> Result<()> {
+    pub fn set_guest_tracing_level(&mut self, level: LevelFilter) -> Result<()> {
         self.check_ready()?;
-        self.mem_mgr.request_guest_log_level_update(log_level)?;
-        self.config.set_max_guest_log_level(log_level);
+        self.config.set_guest_tracing_level(level);
+        Ok(())
+    }
+
+    /// Sets when the guest sends output during future guest calls.
+    ///
+    /// For example, switch to [`GuestTracingDelivery::FlushEachEvent`] and
+    /// repeat a failing call to see its output as it happens.
+    pub fn set_guest_tracing_delivery(&mut self, delivery: GuestTracingDelivery) -> Result<()> {
+        self.check_ready()?;
+        self.config.set_guest_tracing_delivery(delivery);
         Ok(())
     }
 
@@ -277,12 +296,8 @@ impl Sandbox {
     /// [`SandboxConfiguration::guest_msrs`](crate::sandbox::SandboxConfiguration::guest_msrs)),
     /// or the load fails with an MSR mismatch.
     ///
-    /// [`SandboxConfiguration::set_max_guest_log_level`](crate::sandbox::SandboxConfiguration::set_max_guest_log_level)
-    /// or [`Self::log_level`] sets the maximum log level used by the restored guest. For snapshots
-    /// captured before guest initialization, the level is passed to the guest
-    /// during initialization. For snapshots captured after guest
-    /// initialization, the level is requested through guest memory before the
-    /// next guest call.
+    /// [`Self::set_guest_tracing_level`] sets the guest tracing level of the
+    /// restored guest. It applies from the restored guest's first call.
     ///
     /// # Examples
     ///
@@ -373,7 +388,6 @@ impl Sandbox {
         config.set_h2g_buffer_size(snapshot.layout().get_h2g_buffer_size());
         config.set_g2h_pool_pages(snapshot.layout().get_g2h_pool_pages());
         config.set_h2g_pool_pages(snapshot.layout().get_h2g_pool_pages());
-        let max_guest_log_level = config.get_max_guest_log_level();
         let load_info = snapshot.load_info();
 
         let mgr = crate::mem::mgr::SandboxMemoryManager::from_snapshot(&snapshot)?;
@@ -393,10 +407,29 @@ impl Sandbox {
             rng.random::<u64>()
         };
 
-        // For NextAction::Call, initialise is a no-op. Runtime overrides are
-        // delivered through the scratch-memory request below.
-        vm.initialise(seed, &mut hshm, &host_funcs, max_guest_log_level)
-            .map_err(crate::hypervisor::hyperlight_vm::HyperlightVmError::Initialize)?;
+        // For NextAction::Call, initialise is a no-op. The first call sends
+        // the guest tracing configuration through scratch memory.
+        let (tracing_config, span) = if restore_virtq {
+            (GuestTracingConfig::OFF, None)
+        } else {
+            let buffer_size =
+                config.get_guest_tracing_buffer_size(hshm.layout.get_g2h_buffer_size());
+            super::trace::start(
+                &mut hshm,
+                &vm,
+                config.get_guest_tracing_level(),
+                None,
+                config.get_guest_tracing_delivery(),
+                buffer_size,
+            )
+        };
+        let result = vm.initialise(seed, &mut hshm, &host_funcs, tracing_config);
+        if result.is_err() {
+            hshm.drain_tracing_after_failure();
+        }
+        super::trace::end(&mut hshm);
+        drop(span);
+        result.map_err(crate::hypervisor::hyperlight_vm::HyperlightVmError::Initialize)?;
         if matches!(
             snapshot.next_action(),
             super::snapshot::NextAction::Initialise(_)
@@ -442,13 +475,14 @@ impl Sandbox {
             hshm.restore_virtq(virtq)?;
         }
 
-        let mut sbox = Sandbox::from_uninit(host_funcs, hshm, vm, config);
-
-        if let Some(log_level) = max_guest_log_level {
-            sbox.log_level(log_level)?;
-        }
-
-        Ok(sbox)
+        let sent_tracing_config = (!restore_virtq).then_some(tracing_config);
+        Ok(Sandbox::from_uninit(
+            host_funcs,
+            hshm,
+            vm,
+            config,
+            sent_tracing_config,
+        ))
     }
 
     /// Creates a snapshot of the sandbox's current memory state.
@@ -841,6 +875,8 @@ impl Sandbox {
         }
 
         self.snapshot = None;
+        // Restored guest memory holds the snapshot's guest tracing configuration.
+        self.sent_tracing_config = None;
 
         if let Err(error) = self.remove_dynamic_mappings() {
             self.poison();
@@ -874,10 +910,6 @@ impl Sandbox {
 
         self.mem_mgr
             .request_libc_rng_reseed(rand::random::<u32>())?;
-        if let Some(log_level) = self.config.get_max_guest_log_level() {
-            self.mem_mgr.request_guest_log_level_update(log_level)?;
-        }
-
         // The restored snapshot is now our most current snapshot
         self.snapshot = Some(snapshot.clone());
 
@@ -900,7 +932,7 @@ impl Sandbox {
     ///
     /// This is a convenience over [`from_snapshot()`](Self::from_snapshot) that
     /// reuses this sandbox's configuration, host functions, page table root
-    /// finder, guest log level, and interrupt handles. Like
+    /// finder, guest tracing level, and interrupt handles. Like
     /// [`restore()`](Self::restore), recreation removes regions mapped with
     /// [`map_region()`](Self::map_region) or [`map_file_cow()`](Self::map_file_cow).
     ///
@@ -983,7 +1015,7 @@ impl Sandbox {
         since = "0.8.0",
         note = "Deprecated in favour of call and snapshot/restore."
     )]
-    #[instrument(err(Debug), skip(self, args), parent = Span::current())]
+    #[instrument(err(Debug), skip(self, args), parent = Span::current(), level = "Trace")]
     pub fn call_guest_function_by_name<Output: SupportedReturnType>(
         &mut self,
         func_name: &str,
@@ -1066,7 +1098,7 @@ impl Sandbox {
     /// # Ok(())
     /// # }
     /// ```
-    #[instrument(err(Debug), skip(self, args), parent = Span::current())]
+    #[instrument(err(Debug), skip(self, args), parent = Span::current(), level = "Trace")]
     pub fn call<Output: SupportedReturnType>(
         &mut self,
         func_name: &str,
@@ -1271,7 +1303,7 @@ impl Sandbox {
     /// This method will return [`crate::HyperlightError::PoisonedSandbox`] if the sandbox
     /// is currently poisoned. Use [`restore()`](Self::restore) to recover from a poisoned state.
     #[cfg(feature = "fuzzing")]
-    #[instrument(err(Debug), skip(self, args), parent = Span::current())]
+    #[instrument(err(Debug), skip(self, args), parent = Span::current(), level = "Trace")]
     pub fn call_type_erased_guest_function_by_name(
         &mut self,
         func_name: &str,
@@ -1305,7 +1337,7 @@ impl Sandbox {
             self.run_progress_turn()?;
         }
 
-        let result = self.with_guest_execution(|sbox| {
+        let result = self.with_guest_execution(Some(function_name), |sbox| {
             let fc = FunctionCall::new(
                 function_name.to_string(),
                 Some(args),
@@ -1338,7 +1370,7 @@ impl Sandbox {
         self.check_ready()?;
         self.snapshot = None;
 
-        self.with_guest_execution(|sbox| {
+        self.with_guest_execution(None, |sbox| {
             sbox.mem_mgr.flush_h2g_streams()?;
             sbox.progress_pending = true;
             sbox.dispatch_turn(DispatchKind::Progress)?;
@@ -1347,13 +1379,41 @@ impl Sandbox {
         })
     }
 
-    /// Run `op`, which enters the guest. Then clear partial abort bytes, and poison the sandbox
-    /// on a poisoning error. Callers clear cancellation, so a drive's turns share one scope.
+    /// Run `op`, which enters the guest, with guest tracing for `function`. Then clear partial
+    /// abort bytes, and poison the sandbox on a poisoning error. Callers clear cancellation, so a
+    /// drive's turns share one scope.
     fn with_guest_execution<T>(
         &mut self,
+        function: Option<&str>,
         op: impl FnOnce(&mut Self) -> std::result::Result<T, GuestExecutionError>,
     ) -> Result<T> {
-        let result = op(self);
+        let buffer_size = self
+            .config
+            .get_guest_tracing_buffer_size(self.mem_mgr.layout.get_g2h_buffer_size());
+        let (tracing_config, _span) = super::trace::start(
+            &mut self.mem_mgr,
+            &self.vm,
+            self.config.get_guest_tracing_level(),
+            function,
+            self.config.get_guest_tracing_delivery(),
+            buffer_size,
+        );
+        let result = if self.sent_tracing_config == Some(tracing_config) {
+            op(self)
+        } else {
+            self.sent_tracing_config = None;
+            match self.mem_mgr.request_guest_tracing_config(tracing_config) {
+                Ok(()) => {
+                    self.sent_tracing_config = Some(tracing_config);
+                    op(self)
+                }
+                Err(error) => Err(error.into()),
+            }
+        };
+        if result.as_ref().is_err_and(|failure| failure.poison) {
+            self.mem_mgr.drain_tracing_after_failure();
+        }
+        super::trace::end(&mut self.mem_mgr);
         self.mem_mgr.abort_buffer.clear();
 
         result.map_err(|failure| {
@@ -2082,14 +2142,14 @@ mod tests {
     #[test]
     fn resized_capture_keeps_pending_guest_requests() {
         use hyperlight_common::layout::{
-            SCRATCH_TOP_GUEST_LOG_LEVEL_OFFSET, SCRATCH_TOP_LIBC_RNG_SEED_OFFSET,
+            SCRATCH_TOP_GUEST_TRACING_CONFIG_OFFSET, SCRATCH_TOP_LIBC_RNG_SEED_OFFSET,
         };
 
         fn requests(sbox: &Sandbox) -> [u64; 2] {
             let scratch = &sbox.mem_mgr.scratch_mem;
             [
                 SCRATCH_TOP_LIBC_RNG_SEED_OFFSET,
-                SCRATCH_TOP_GUEST_LOG_LEVEL_OFFSET,
+                SCRATCH_TOP_GUEST_TRACING_CONFIG_OFFSET,
             ]
             .map(|offset| {
                 scratch
@@ -2104,9 +2164,8 @@ mod tests {
             .unwrap();
         let snapshot = sbox.snapshot().unwrap();
         sbox.restore(snapshot).unwrap();
-        sbox.log_level(tracing_core::LevelFilter::INFO).unwrap();
         let pending = requests(&sbox);
-        assert!(pending.iter().all(|&request| request != 0));
+        assert_ne!(pending[0], 0, "restore requests a libc RNG reseed");
 
         sbox.snapshot_with_options(&scratch(2 << 20)).unwrap();
 
@@ -2833,6 +2892,33 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(not(gdb), target_arch = "x86_64"))]
+    fn failed_counter_rate_read_is_cached() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let fault_plan = sandbox.vm.inject_vm_faults([VmOperation::CounterHz]);
+        sandbox.call::<i32>("AddToStatic", 1i32).unwrap();
+        assert!(!fault_plan.is_consumed(), "read with tracing off");
+
+        sandbox
+            .set_guest_tracing_level(tracing::level_filters::LevelFilter::INFO)
+            .unwrap();
+        sandbox.call::<i32>("AddToStatic", 1i32).unwrap();
+        assert!(!fault_plan.is_consumed(), "read with no subscriber");
+
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_test_writer()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            sandbox.call::<i32>("AddToStatic", 1i32).unwrap();
+        });
+        assert!(fault_plan.is_consumed());
+        assert_eq!(sandbox.vm.counter_hz(), None);
+    }
+
+    #[test]
     fn snapshots_generate_bootstrap_independently_of_live_rings() {
         let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .build()
@@ -2894,7 +2980,7 @@ mod tests {
         sandbox.mem_mgr.abort_buffer.extend_from_slice(&[0xAA; 8]);
 
         let error = sandbox
-            .with_guest_execution(|sandbox| {
+            .with_guest_execution(None, |sandbox| {
                 let call =
                     FunctionCall::new("GetStatic".into(), None, FunctionCallType::Guest, i32::TYPE);
                 sandbox.mem_mgr.write_guest_function_call(call)?;
@@ -3700,7 +3786,7 @@ mod tests {
             .host_function("Echo42", || 42i64)
             .build()
             .unwrap();
-        target.log_level(LevelFilter::ERROR).unwrap();
+        target.set_guest_tracing_level(LevelFilter::ERROR).unwrap();
         let finder_called = flagging_pt_root_finder(&mut target);
         let map_mem = allocate_guest_memory();
         let region = region_for_memory(&map_mem, 0x200000000_usize, MemoryRegionFlags::READ);
@@ -3713,7 +3799,7 @@ mod tests {
         assert_eq!(target.status(), SandboxStatus::Ready);
         assert_eq!(target.vm.get_mapped_regions().count(), 0);
         assert_eq!(
-            target.config.get_max_guest_log_level(),
+            target.config.get_guest_tracing_level(),
             Some(LevelFilter::ERROR)
         );
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 42);
@@ -4956,7 +5042,6 @@ mod tests {
     }
 
     /// Helper: create a Sandbox from the simple guest with default config.
-    #[cfg(feature = "trace_guest")]
     fn sandbox_for_gva_tests() -> Sandbox {
         let path = simple_guest_as_pathbuf();
         SandboxBuilder::from_file(path).build().unwrap()
@@ -4965,7 +5050,6 @@ mod tests {
     /// Helper: read memory at `gva` of length `len` from the guest side via
     /// `ReadMappedBuffer(gva, len, false)` and from the host side via
     /// `read_guest_memory_by_gva`, then assert both views are identical.
-    #[cfg(feature = "trace_guest")]
     fn assert_gva_read_matches(sbox: &mut Sandbox, gva: u64, len: usize) {
         // Guest reads via its own page tables
         let expected: Vec<u8> = sbox
@@ -4990,7 +5074,6 @@ mod tests {
     /// Test reading a small buffer (< 1 page) from guest memory via GVA.
     /// Uses the guest code section which is already identity-mapped.
     #[test]
-    #[cfg(feature = "trace_guest")]
     fn read_guest_memory_by_gva_single_page() {
         let mut sbox = sandbox_for_gva_tests();
         let code_gva = sbox.mem_mgr.layout.get_guest_code_gva() as u64;
@@ -5000,7 +5083,6 @@ mod tests {
     /// Test reading exactly one full page (4096 bytes) from guest memory.
     /// Uses the guest code section
     #[test]
-    #[cfg(feature = "trace_guest")]
     fn read_guest_memory_by_gva_full_page() {
         let mut sbox = sandbox_for_gva_tests();
         let code_gva = sbox.mem_mgr.layout.get_guest_code_gva() as u64;
@@ -5010,7 +5092,6 @@ mod tests {
     /// Test that a read starting at an odd (non-page-aligned) address and
     /// spanning two page boundaries returns correct data.
     #[test]
-    #[cfg(feature = "trace_guest")]
     fn read_guest_memory_by_gva_unaligned_cross_page() {
         let mut sbox = sandbox_for_gva_tests();
         let code_gva = sbox.mem_mgr.layout.get_guest_code_gva() as u64;
@@ -5026,7 +5107,6 @@ mod tests {
 
     /// Test reading exactly two full pages (8192 bytes) from guest memory.
     #[test]
-    #[cfg(feature = "trace_guest")]
     fn read_guest_memory_by_gva_two_full_pages() {
         let mut sbox = sandbox_for_gva_tests();
         let code_gva = sbox.mem_mgr.layout.get_guest_code_gva() as u64;
@@ -5037,7 +5117,6 @@ mod tests {
     /// 100 bytes before the end of the first page and reads 200 bytes
     /// into the second page.
     #[test]
-    #[cfg(feature = "trace_guest")]
     fn read_guest_memory_by_gva_cross_page_boundary() {
         let mut sbox = sandbox_for_gva_tests();
         let code_gva = sbox.mem_mgr.layout.get_guest_code_gva() as u64;
@@ -7023,291 +7102,6 @@ mod tests {
                 .build()
                 .unwrap();
             assert_eq!(sbox.call::<i32>("GetStatic", ()).unwrap(), 0);
-        }
-
-        /// `max_guest_log_level` configured through the
-        /// `SandboxConfiguration` passed to `from_snapshot` is honored for a
-        /// pre-init (`NextAction::Initialise`) snapshot: the guest runs its
-        /// entrypoint with the configured filter, so a higher level lets more
-        /// guest log messages through than a lower one. Before this was
-        /// plumbed, `from_snapshot` always passed `None` (falling back to
-        /// `RUST_LOG`), so both counts below would be equal.
-        ///
-        /// Ignored because it installs a process-global `log` logger; run
-        /// in isolation via the `test-isolated` Justfile recipe.
-        #[test]
-        #[ignore]
-        fn max_guest_log_level_is_honored_from_snapshot() {
-            use hyperlight_common::log_level::GuestLogFilter;
-            use hyperlight_testing::logger::{LOGGER, Logger};
-            use tracing_core::LevelFilter;
-
-            Logger::initialize_test_logger();
-            LOGGER.set_max_level(log::LevelFilter::Trace);
-
-            // Build a fresh pre-init sandbox with the given guest log level,
-            // emit one guest log message at each level, and count how many
-            // reached the host (guest logs carry target "hyperlight_guest").
-            let count_guest_logs = |max_level: LevelFilter| -> usize {
-                let snap = Snapshot::from_binary(
-                    GuestBinary::FilePath(simple_guest_as_pathbuf()),
-                    SandboxConfiguration::default(),
-                )
-                .unwrap();
-                let mut config = SandboxConfiguration::default();
-                config.set_max_guest_log_level(max_level);
-                let mut sbox =
-                    Sandbox::from_snapshot(Arc::new(snap), HostFunctions::default(), Some(config))
-                        .unwrap();
-
-                // Drop any log records emitted while the guest initialised.
-                LOGGER.clear_log_calls();
-
-                for level in [
-                    LevelFilter::TRACE,
-                    LevelFilter::DEBUG,
-                    LevelFilter::INFO,
-                    LevelFilter::WARN,
-                    LevelFilter::ERROR,
-                ] {
-                    let encoded: u64 = GuestLogFilter::from(level).into();
-                    sbox.call::<()>("LogMessage", ("hello".to_string(), encoded as i32))
-                        .unwrap();
-                }
-
-                let count = (0..LOGGER.num_log_calls())
-                    .filter_map(|i| LOGGER.get_log_call(i))
-                    .filter(|c| c.target == "hyperlight_guest")
-                    .count();
-                LOGGER.clear_log_calls();
-                count
-            };
-
-            let trace_count = count_guest_logs(LevelFilter::TRACE);
-            let error_count = count_guest_logs(LevelFilter::ERROR);
-
-            assert!(
-                error_count >= 1,
-                "an ERROR-level guest log must reach the host, got {error_count}"
-            );
-            assert!(
-                trace_count > error_count,
-                "TRACE must let more guest logs through than ERROR (trace={trace_count}, \
-                 error={error_count}); equal counts mean max_guest_log_level was ignored"
-            );
-        }
-
-        /// A configured log level overrides the level captured by an initialized snapshot.
-        ///
-        /// Ignored because it installs a process-global `log` logger; run
-        /// in isolation via the `test-isolated` Justfile recipe.
-        #[test]
-        #[ignore]
-        fn max_guest_log_level_overrides_initialized_snapshot() {
-            use hyperlight_common::log_level::GuestLogFilter;
-            use hyperlight_testing::logger::{LOGGER, Logger};
-            use tracing_core::LevelFilter;
-
-            Logger::initialize_test_logger();
-            LOGGER.set_max_level(log::LevelFilter::Trace);
-
-            let initialized_snapshot = |captured_level: LevelFilter| {
-                SandboxBuilder::from_file(simple_guest_as_pathbuf())
-                    .guest_log_level(captured_level)
-                    .build()
-                    .unwrap()
-                    .snapshot()
-                    .unwrap()
-            };
-
-            let count_guest_logs =
-                |snapshot: Arc<Snapshot>, override_level: Option<LevelFilter>| -> usize {
-                    let config = override_level.map(|level| {
-                        let mut config = SandboxConfiguration::default();
-                        config.set_max_guest_log_level(level);
-                        config
-                    });
-                    let mut sandbox =
-                        Sandbox::from_snapshot(snapshot, HostFunctions::default(), config).unwrap();
-
-                    LOGGER.clear_log_calls();
-                    for level in [
-                        LevelFilter::TRACE,
-                        LevelFilter::DEBUG,
-                        LevelFilter::INFO,
-                        LevelFilter::WARN,
-                        LevelFilter::ERROR,
-                    ] {
-                        let encoded: u64 = GuestLogFilter::from(level).into();
-                        sandbox
-                            .call::<()>("LogMessage", ("hello".to_string(), encoded as i32))
-                            .unwrap();
-                    }
-
-                    let count = (0..LOGGER.num_log_calls())
-                        .filter_map(|i| LOGGER.get_log_call(i))
-                        .filter(|call| call.target == "hyperlight_guest")
-                        .count();
-                    LOGGER.clear_log_calls();
-                    count
-                };
-
-            let trace_snapshot = initialized_snapshot(LevelFilter::TRACE);
-            let error_snapshot = initialized_snapshot(LevelFilter::ERROR);
-
-            let captured_trace = count_guest_logs(trace_snapshot.clone(), None);
-            let overridden_trace = count_guest_logs(trace_snapshot, Some(LevelFilter::ERROR));
-            let captured_error = count_guest_logs(error_snapshot.clone(), None);
-            let overridden_error = count_guest_logs(error_snapshot, Some(LevelFilter::TRACE));
-
-            assert!(
-                captured_trace > overridden_trace,
-                "ERROR override should reduce TRACE snapshot logs (trace={}, error={})",
-                captured_trace,
-                overridden_trace
-            );
-            assert!(
-                overridden_error > captured_error,
-                "TRACE override should increase ERROR snapshot logs (trace={}, error={})",
-                overridden_error,
-                captured_error
-            );
-        }
-
-        /// A runtime log-level override set on a Sandbox survives restore.
-        ///
-        /// Ignored because it installs a process-global `log` logger; run
-        /// in isolation via the `test-isolated` Justfile recipe.
-        #[test]
-        #[ignore]
-        fn max_guest_log_level_setter_survives_restore() {
-            use hyperlight_common::log_level::GuestLogFilter;
-            use hyperlight_testing::logger::{LOGGER, Logger};
-            use tracing_core::LevelFilter;
-
-            Logger::initialize_test_logger();
-            LOGGER.set_max_level(log::LevelFilter::Trace);
-
-            let mut source = SandboxBuilder::from_file(simple_guest_as_pathbuf())
-                .guest_log_level(LevelFilter::TRACE)
-                .build()
-                .unwrap();
-            let snapshot = source.snapshot().unwrap();
-            let mut sandbox = SandboxBuilder::from_snapshot(snapshot.clone())
-                .build()
-                .unwrap();
-            sandbox.log_level(LevelFilter::ERROR).unwrap();
-
-            let count_guest_logs = |sandbox: &mut Sandbox| {
-                LOGGER.clear_log_calls();
-                for level in [
-                    LevelFilter::TRACE,
-                    LevelFilter::DEBUG,
-                    LevelFilter::INFO,
-                    LevelFilter::WARN,
-                    LevelFilter::ERROR,
-                ] {
-                    let encoded: u64 = GuestLogFilter::from(level).into();
-                    sandbox
-                        .call::<()>("LogMessage", ("hello".to_string(), encoded as i32))
-                        .unwrap();
-                }
-                let count = (0..LOGGER.num_log_calls())
-                    .filter_map(|i| LOGGER.get_log_call(i))
-                    .filter(|call| call.target == "hyperlight_guest")
-                    .count();
-                LOGGER.clear_log_calls();
-                count
-            };
-
-            let before_restore = count_guest_logs(&mut sandbox);
-            sandbox.restore(snapshot).unwrap();
-            let after_restore = count_guest_logs(&mut sandbox);
-
-            assert_eq!(before_restore, 1);
-            assert_eq!(before_restore, after_restore);
-        }
-
-        /// Runtime log-level updates can disable and re-enable guest tracing.
-        ///
-        /// Ignored because it installs a process-global `log` logger. Run in
-        /// isolation via the `test-isolated` Justfile recipe.
-        #[test]
-        #[ignore]
-        fn max_guest_log_level_can_be_disabled_and_reenabled() {
-            use hyperlight_common::log_level::GuestLogFilter;
-            use hyperlight_testing::logger::{LOGGER, Logger};
-            use tracing_core::LevelFilter;
-
-            Logger::initialize_test_logger();
-            LOGGER.set_max_level(log::LevelFilter::Trace);
-
-            let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
-                .guest_log_level(LevelFilter::TRACE)
-                .build()
-                .unwrap();
-            let encoded: u64 = GuestLogFilter::Trace.into();
-            let count_guest_logs = |sandbox: &mut Sandbox| {
-                LOGGER.clear_log_calls();
-                sandbox
-                    .call::<()>("LogMessage", ("hello".to_string(), encoded as i32))
-                    .unwrap();
-                (0..LOGGER.num_log_calls())
-                    .filter_map(|i| LOGGER.get_log_call(i))
-                    .filter(|call| call.target == "hyperlight_guest")
-                    .count()
-            };
-
-            assert!(count_guest_logs(&mut sandbox) > 0);
-            sandbox.log_level(LevelFilter::OFF).unwrap();
-            assert_eq!(count_guest_logs(&mut sandbox), 0);
-            sandbox.log_level(LevelFilter::TRACE).unwrap();
-            assert!(count_guest_logs(&mut sandbox) > 0);
-        }
-
-        /// Callsites reached while the guest runs at `OFF` still produce trace
-        /// data once the level is raised, matching a guest started at `TRACE`.
-        ///
-        /// Ignored because it installs a process-global `log` logger. Run in
-        /// isolation via the `test-isolated` Justfile recipe.
-        #[test]
-        #[ignore]
-        fn max_guest_log_level_can_be_enabled_after_off_init() {
-            use hyperlight_common::log_level::GuestLogFilter;
-            use hyperlight_testing::logger::{LOGGER, Logger};
-            use tracing_core::LevelFilter;
-
-            Logger::initialize_test_logger();
-            LOGGER.set_max_level(log::LevelFilter::Trace);
-
-            let encoded: u64 = GuestLogFilter::Trace.into();
-            let count_guest_logs = |sandbox: &mut Sandbox| {
-                LOGGER.clear_log_calls();
-                sandbox
-                    .call::<()>("LogMessage", ("hello".to_string(), encoded as i32))
-                    .unwrap();
-                (0..LOGGER.num_log_calls())
-                    .filter_map(|i| LOGGER.get_log_call(i))
-                    .filter(|call| call.target == "hyperlight_guest")
-                    .count()
-            };
-
-            let mut from_trace = SandboxBuilder::from_file(simple_guest_as_pathbuf())
-                .guest_log_level(LevelFilter::TRACE)
-                .build()
-                .unwrap();
-            let _ = count_guest_logs(&mut from_trace);
-            let expected = count_guest_logs(&mut from_trace);
-
-            let mut from_off = SandboxBuilder::from_file(simple_guest_as_pathbuf())
-                .guest_log_level(LevelFilter::OFF)
-                .build()
-                .unwrap();
-            // Runs the guest at OFF so its callsites cache a disabled interest.
-            assert_eq!(count_guest_logs(&mut from_off), 0);
-
-            from_off.log_level(LevelFilter::TRACE).unwrap();
-            assert_eq!(count_guest_logs(&mut from_off), expected);
         }
 
         /// Two sandboxes built from clones of one `Arc<Snapshot>` can

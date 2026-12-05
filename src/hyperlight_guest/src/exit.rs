@@ -18,9 +18,7 @@ pub extern "C" fn abort() -> ! {
 
 /// Exits the VM with an Abort OUT action and a specific code.
 pub fn abort_with_code(code: &[u8]) -> ! {
-    // End any ongoing trace before aborting
-    #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
-    hyperlight_guest_tracing::end_trace();
+    hyperlight_guest_tracing::flush_on_abort();
     outb(OutBAction::Abort as u16, code);
     outb(OutBAction::Abort as u16, &[0xFF]); // send abort terminator (if not included in code)
     unreachable!()
@@ -31,9 +29,19 @@ pub fn abort_with_code(code: &[u8]) -> ! {
 /// # Safety
 /// This function is unsafe because it dereferences a raw pointer.
 pub unsafe fn abort_with_code_and_message(code: &[u8], message_ptr: *const c_char) -> ! {
-    // End any ongoing trace before aborting
-    #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
-    hyperlight_guest_tracing::end_trace();
+    hyperlight_guest_tracing::flush_on_abort();
+    // SAFETY: The caller guarantees `message_ptr`.
+    unsafe { abort_without_flush(code, message_ptr) }
+}
+
+/// Aborts with a code and a message without sending buffered guest tracing output.
+///
+/// The physical page allocator uses it, since it can run while the heap lock
+/// is held and a flush can allocate.
+///
+/// # Safety
+/// `message_ptr` must point to a valid NUL-terminated string.
+pub(crate) unsafe fn abort_without_flush(code: &[u8], message_ptr: *const c_char) -> ! {
     unsafe {
         // Step 1: Send abort code (typically 1 byte, but `code` allows flexibility)
         outb(OutBAction::Abort as u16, code);
@@ -62,7 +70,6 @@ pub fn write_abort(code: &[u8]) {
 
 /// OUT bytes to the host through multiple exits.
 pub(crate) fn outb(port: u16, data: &[u8]) {
-    // Ensure all tracing data is flushed before sending OUT bytes
     unsafe {
         let mut i = 0;
         while i < data.len() {

@@ -40,7 +40,7 @@ pub unsafe fn alloc_phys_pages(n: u64) -> u64 {
     let limit = crate::layout::allocator_limit_gpa();
     if prev_base.checked_add(nbytes).is_none_or(|end| end > limit) {
         unsafe {
-            crate::exit::abort_with_code_and_message(
+            crate::exit::abort_without_flush(
                 &[ErrorCode::MallocFailed as u8],
                 c"Out of physical memory".as_ptr(),
             )

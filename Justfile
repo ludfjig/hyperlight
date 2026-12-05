@@ -131,9 +131,6 @@ test-like-ci config=default-target hypervisor="kvm":
     @# test the crashdump feature
     {{ set-env-command }}RUST_LOG='debug'; just test-rust-crashdump {{config}}
 
-    @# test the tracing related features
-    {{ if os() == "linux" { "RUST_LOG=debug just test-rust-tracing " + config + " " + if hypervisor == "mshv3" { "mshv3" } else { "kvm" } } else { "" } }}
-
     @# test generated C# bindings against witguest
     {{ if arch() == "x86_64" { "just test-csharp-bindings " + config } else { "" } }}
 
@@ -153,7 +150,7 @@ code-checks-like-ci config=default-target hypervisor="kvm":
     {{ if os() == "linux" { "just clippy-exhaustive " + config } else { "" } }}
 
     @# Verify MSRV
-    ./dev/verify-msrv.sh hyperlight-common hyperlight-guest hyperlight-guest-bin hyperlight-host hyperlight-component-util hyperlight-component-macro hyperlight-component-csharp hyperlight-guest-tracing
+    ./dev/verify-msrv.sh hyperlight-common hyperlight-guest hyperlight-guest-bin hyperlight-host hyperlight-component-util hyperlight-component-macro hyperlight-component-csharp hyperlight-guest-tracing hyperlight-otel
 
     @# Check cargo features compile
     just check
@@ -195,9 +192,6 @@ build-test-like-ci config=default-target hypervisor="kvm":
 
     @# Run Rust Crashdump tests
     {{ set-env-command }}RUST_LOG='debug'; just test-rust-crashdump {{config}}
-
-    @# Run Rust Tracing tests
-    {{ if os() == "linux" { "RUST_LOG=debug just test-rust-tracing " + config } else { "" } }}
 
 run-examples-like-ci config=default-target hypervisor="kvm":
     @# Run Rust examples - Windows
@@ -274,6 +268,7 @@ test-tools target=default-target:
 # runs unit tests
 test-unit target=default-target features="" runner="test":
     {{ cargo-cmd }} {{ runner }} {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} {{ if runner == "test" { "--profile=" } else { "--cargo-profile=" } }}{{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} --lib
+    {{ cargo-cmd }} {{ runner }} -p hyperlight-guest-tracing {{ if runner == "test" { "--profile=" } else { "--cargo-profile=" } }}{{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} --lib
 
 # runs loom concurrency tests
 test-loom:
@@ -283,13 +278,6 @@ test-loom:
 test-isolated target=default-target features="" :
     {{ if os() == "windows" { 'just test-surrogate-directory ' + target + ' "' + features + '"' } else { "" } }}
     {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- sandbox::uninitialized::tests::test_log_trace --exact --ignored
-    {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- sandbox::outb::tests::test_log_emit_guest_log --exact --ignored
-    {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- sandbox::initialized::tests::from_snapshot::max_guest_log_level_is_honored_from_snapshot --exact --ignored
-    {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- sandbox::initialized::tests::from_snapshot::max_guest_log_level_overrides_initialized_snapshot --exact --ignored
-    {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- sandbox::initialized::tests::from_snapshot::max_guest_log_level_setter_survives_restore --exact --ignored
-    {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- sandbox::initialized::tests::from_snapshot::max_guest_log_level_can_be_disabled_and_reenabled --exact --ignored
-    {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- sandbox::initialized::tests::from_snapshot::max_guest_log_level_can_be_enabled_after_off_init --exact --ignored
-    {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --test integration_test -- log_message --exact --ignored
     @# CPU vendor check, gated to known CI runner hardware
     {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- sandbox::snapshot::file::config::tests::cpu_vendor_current_is_recognized --exact --ignored
     @# Slow host-dependent MSR audit. Run once per x86_64 CI profile.
@@ -310,6 +298,10 @@ test-integration target=default-target features="" runner="test":
     @# cache here. It verifies in its own step (see the snapshot-goldens
     @# recipes).
     {{ cargo-cmd }} {{ runner }} -p hyperlight-host {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} {{ if runner == "test" { "--profile=" } else { "--cargo-profile=" } }}{{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} --test '*'
+
+    @# hyperlight-otel tests, including runs against a real sandbox. They use
+    @# the host's default features, so they run once.
+    {{ if features == "" { cargo-cmd + " " + runner + " -p hyperlight-otel " + (if runner == "test" { "--profile=" } else { "--cargo-profile=" }) + (if target == "debug" { "dev" } else { target }) + " " + target-triple-flag } else { "" } }}
 
 # tests compilation with no default features on different platforms
 test-compilation-no-default-features target=default-target:
@@ -351,19 +343,12 @@ test-rust-gdb-debugging target=default-target features="":
 
 # Stream unit and integration tests use the Rust simple guest.
 test-streams target=default-target:
-    {{ cargo-cmd }} test -p hyperlight-common -p hyperlight-guest -p hyperlight-host --features streams --lib --test stream_tests --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
+    {{ cargo-cmd }} test -p hyperlight-common -p hyperlight-guest -p hyperlight-host --features streams --lib --test stream_tests --test guest_tracing --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
 
 # rust test for crashdump
 test-rust-crashdump target=default-target features="":
     {{ cargo-cmd }} test --profile={{ if target == "debug" { "dev" } else { target } }}  {{ target-triple-flag }} {{ if features =="" {'--features crashdump'} else { "--features crashdump," + features } }} -- test_crashdump
     {{ cargo-cmd }} test --profile={{ if target == "debug" { "dev" } else { target } }}  {{ target-triple-flag }} --example crashdump {{ if features =="" {'--features crashdump'} else { "--features crashdump," + features } }}
-
-# rust test for tracing
-test-rust-tracing target=default-target features="":
-    # Run tests for the tracing guest and macro
-    {{ cargo-cmd }} test -p hyperlight-guest-tracing -F trace --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
-    {{ cargo-cmd }} test -p hyperlight-common -F trace_guest --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
-    {{ cargo-cmd }} test -p hyperlight-host --profile={{ if target == "debug" { "dev" } else { target } }} {{ if features =="" {'--features trace_guest'} else { "--features trace_guest," + features } }} {{ target-triple-flag }}
 
 test-doc target=default-target features="":
     {{ cargo-cmd }} test --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} {{ if features =="" {''} else { "--features " + features } }} --doc
@@ -390,7 +375,7 @@ miri-tests: (ensure-cargo-nextest) (ensure-nightly-miri)
     @# A Miri interpreter is single-threaded, so libtest's --test-threads cannot
     @# use more than one core. Nextest spawns one Miri process per test.
     # We can add more as needed
-    cargo +{{nightly-toolchain}} miri nextest run -p hyperlight-common -F trace_guest -j {{miri-jobs}}
+    cargo +{{nightly-toolchain}} miri nextest run -p hyperlight-common -j {{miri-jobs}}
     cargo +{{nightly-toolchain}} miri nextest run -p hyperlight-host --lib -E 'test(/mem::shared_mem::tests/)' -j {{miri-jobs}}
 
 ################
@@ -401,7 +386,7 @@ check:
     {{ cargo-cmd }} check  {{ target-triple-flag }}
     {{ cargo-cmd }} check -p hyperlight-host --features crashdump  {{ target-triple-flag }}
     {{ cargo-cmd }} check -p hyperlight-host --features gdb  {{ target-triple-flag }}
-    {{ cargo-cmd }} check -p hyperlight-host --features trace_guest,mem_profile  {{ target-triple-flag }}
+    {{ cargo-cmd }} check -p hyperlight-host --features mem_profile  {{ target-triple-flag }}
     {{ cargo-cmd }} check -p hyperlight-host --features hw-interrupts,acknowledge-hw-interrupts-removal  {{ target-triple-flag }}
 
 fmt-check: (ensure-nightly-fmt)
@@ -424,6 +409,7 @@ fmt-apply: (ensure-nightly-fmt)
 clippy target=default-target:
     {{ cargo-cmd }} clippy --all-targets {{ if hyperlight-target-arch == "x86_64" { "--all-features" } else { "" } }} --profile={{ if target == "debug" { "dev" } else { target } }}  {{ target-triple-flag }} -- -D warnings
     {{ cargo-cmd }} clippy -p hyperlight-ci --all-targets --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -- -D warnings
+    {{ cargo-cmd }} clippy -p hyperlight-otel --all-targets --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -- -D warnings
 
 # for use on a linux host-machine when cross-compiling to windows. Uses the windows-gnu which should be sufficient for most purposes
 clippyw target=default-target:
@@ -451,7 +437,8 @@ clippy-exhaustive target=default-target:
     ./hack/clippy-package-features.sh hyperlight-component-util {{ target }} {{ target-triple }}
     ./hack/clippy-package-features.sh hyperlight-component-csharp {{ target }} {{ target-triple }}
     ./hack/clippy-package-features.sh hyperlight-csharp-test-native {{ target }} {{ target-triple }}
-    {{ if hyperlight-target-arch == "x86_64" { "./hack/clippy-package-features.sh hyperlight-guest-tracing " + target } else { "" } }}
+    ./hack/clippy-package-features.sh hyperlight-guest-tracing {{ target }}
+    ./hack/clippy-package-features.sh hyperlight-otel {{ target }} {{ target-triple }}
     just clippy-guests {{ target }}
 
 # Test a specific package with all feature combinations
@@ -460,7 +447,7 @@ clippy-package package target=default-target:
 
 # Verify Minimum Supported Rust Version
 verify-msrv:
-    ./dev/verify-msrv.sh hyperlight-common hyperlight-guest hyperlight-guest-bin hyperlight-host hyperlight-component-util hyperlight-component-macro hyperlight-component-csharp hyperlight-guest-tracing
+    ./dev/verify-msrv.sh hyperlight-common hyperlight-guest hyperlight-guest-bin hyperlight-host hyperlight-component-util hyperlight-component-macro hyperlight-component-csharp hyperlight-guest-tracing hyperlight-otel
 
 #####################
 ### RUST EXAMPLES ###
@@ -518,19 +505,16 @@ bench features="":
 fuzz_memory_limit := "4096"
 
 # Fuzzes the given target
-# Uses *case* for compatibility to determine if the target is a tracing fuzzer or not
 fuzz fuzz-target:
-    case "{{ fuzz-target }}" in *trace*) just fuzz-trace {{ fuzz-target }} ;; *) cargo +{{nightly-toolchain}} fuzz run {{ fuzz-target }} --release -- -rss_limit_mb={{ fuzz_memory_limit }} ;; esac
+    cargo +{{nightly-toolchain}} fuzz run {{ fuzz-target }} --release -- -rss_limit_mb={{ fuzz_memory_limit }}
 
 # Fuzzes the given target. Stops after `max_time` seconds
-# Uses *case* for compatibility to determine if the target is a tracing fuzzer or not
 fuzz-timed fuzz-target max_time:
-    case "{{ fuzz-target }}" in *trace*) just fuzz-trace-timed {{ max_time }} {{ fuzz-target }} ;; *) cargo +{{nightly-toolchain}} fuzz run {{ fuzz-target }} --release -- -rss_limit_mb={{ fuzz_memory_limit }} -max_total_time={{ max_time }} ;; esac
+    cargo +{{nightly-toolchain}} fuzz run {{ fuzz-target }} --release -- -rss_limit_mb={{ fuzz_memory_limit }} -max_total_time={{ max_time }}
 
 # Minimises the corpus of the given target to the smallest set preserving coverage
-# Uses *case* for compatibility to determine if the target is a tracing fuzzer or not
 fuzz-cmin fuzz-target:
-    case "{{ fuzz-target }}" in *trace*) just fuzz-trace-cmin {{ fuzz-target }} ;; *) cargo +nightly fuzz cmin {{ fuzz-target }} --release -- -rss_limit_mb={{ fuzz_memory_limit }} ;; esac
+    cargo +nightly fuzz cmin {{ fuzz-target }} --release -- -rss_limit_mb={{ fuzz_memory_limit }}
 
 # Builds fuzzers for submission to external fuzzing services
 build-fuzzers: (build-fuzzer "fuzz_guest_call") (build-fuzzer "fuzz_host_call") (build-fuzzer "fuzz_host_print")
@@ -539,43 +523,9 @@ build-fuzzers: (build-fuzzer "fuzz_guest_call") (build-fuzzer "fuzz_host_call") 
 build-fuzzer fuzz-target:
     cargo +{{nightly-toolchain}} fuzz build {{ fuzz-target }}
 
-# Fuzzes the guest with tracing enabled
-fuzz-trace fuzz-target="fuzz_guest_trace":
-    # We need to build the trace guest with the trace feature enabled
-    just build-rust-guests release trace_guest
-    just move-rust-guests release
-    RUST_LOG="trace,hyperlight_guest=trace,hyperlight_guest_bin=trace" cargo +{{nightly-toolchain}} fuzz run {{ fuzz-target }} --features trace --release -- -rss_limit_mb={{ fuzz_memory_limit }}
-    # Rebuild the trace guest without the trace feature to avoid affecting other tests
-    just build-rust-guests release
-    just move-rust-guests release
-
-# Fuzzes the guest with tracing enabled. Stops after `max_time` seconds
-fuzz-trace-timed max_time fuzz-target="fuzz_guest_trace":
-    # We need to build the trace guest with the trace feature enabled
-    just build-rust-guests release trace_guest
-    just move-rust-guests release
-    RUST_LOG="trace,hyperlight_guest=trace,hyperlight_guest_bin=trace" cargo +{{nightly-toolchain}} fuzz run {{ fuzz-target }} --features trace --release -- -rss_limit_mb={{ fuzz_memory_limit }} -max_total_time={{ max_time }}
-    # Rebuild the trace guest without the trace feature to avoid affecting other tests
-    just build-rust-guests release
-    just move-rust-guests release
-
-# Minimises the corpus of a tracing fuzzer
-# cmin re-executes every input, so the trace guest must be in place for it
-fuzz-trace-cmin fuzz-target="fuzz_guest_trace":
-    # We need to build the trace guest with the trace feature enabled
-    just build-rust-guests release trace_guest
-    just move-rust-guests release
-    RUST_LOG="trace,hyperlight_guest=trace,hyperlight_guest_bin=trace" cargo +nightly fuzz cmin {{ fuzz-target }} --features trace --release -- -rss_limit_mb={{ fuzz_memory_limit }}
-    # Rebuild the trace guest without the trace feature to avoid affecting other tests
-    just build-rust-guests release
-    just move-rust-guests release
-
-build-trace-fuzzers:
-    cargo +{{nightly-toolchain}} fuzz build fuzz_guest_trace --features trace
-
 # Builds every fuzz target with the flags `just fuzz` uses
 build-fuzz-targets:
-    targets="$(cargo +{{nightly-toolchain}} fuzz list)" && [ -n "$targets" ] && for t in $targets; do case "$t" in *trace*) f="--features trace" ;; *) f="" ;; esac; cargo +{{nightly-toolchain}} fuzz build "$t" --release $f || exit 1; done
+    targets="$(cargo +{{nightly-toolchain}} fuzz list)" && [ -n "$targets" ] && for t in $targets; do cargo +{{nightly-toolchain}} fuzz build "$t" --release || exit 1; done
 
 ####################
 ### COVERAGE #######
@@ -617,22 +567,11 @@ coverage-run hypervisor="kvm": ensure-cargo-llvm-cov
 
     # isolated tests (require running separately due to global state)
     cargo +{{nightly-toolchain}} test -p hyperlight-host --lib -- sandbox::uninitialized::tests::test_log_trace --exact --ignored
-    cargo +{{nightly-toolchain}} test -p hyperlight-host --lib -- sandbox::outb::tests::test_log_emit_guest_log --exact --ignored
-    cargo +{{nightly-toolchain}} test -p hyperlight-host --lib -- sandbox::initialized::tests::from_snapshot::max_guest_log_level_is_honored_from_snapshot --exact --ignored
-    cargo +{{nightly-toolchain}} test -p hyperlight-host --lib -- sandbox::initialized::tests::from_snapshot::max_guest_log_level_overrides_initialized_snapshot --exact --ignored
-    cargo +{{nightly-toolchain}} test -p hyperlight-host --lib -- sandbox::initialized::tests::from_snapshot::max_guest_log_level_setter_survives_restore --exact --ignored
-    cargo +{{nightly-toolchain}} test -p hyperlight-host --lib -- sandbox::initialized::tests::from_snapshot::max_guest_log_level_can_be_disabled_and_reenabled --exact --ignored
-    cargo +{{nightly-toolchain}} test -p hyperlight-host --lib -- sandbox::initialized::tests::from_snapshot::max_guest_log_level_can_be_enabled_after_off_init --exact --ignored
-    cargo +{{nightly-toolchain}} test -p hyperlight-host --test integration_test -- log_message --exact --ignored
     cargo +{{nightly-toolchain}} test -p hyperlight-host --no-default-features -F function_call_metrics,{{ if hypervisor == "mshv3" { "mshv3" } else { "kvm" } }} --lib -- metrics::tests::test_metrics_are_emitted --exact
 
     # crashdump tests + example
     cargo +{{nightly-toolchain}} test {{ coverage-packages }} --no-default-features --features crashdump,{{ if hypervisor == "mshv3" { "mshv3" } else { "kvm" } }} --tests -- test_crashdump
     cargo +{{nightly-toolchain}} run --no-default-features --features crashdump,{{ if hypervisor == "mshv3" { "mshv3" } else { "kvm" } }} --example crashdump
-
-    # tracing feature tests (host-side only; hyperlight-guest-tracing is no_std)
-    cargo +{{nightly-toolchain}} test -p hyperlight-common --no-default-features --features trace_guest --tests -- --skip stress_test
-    cargo +{{nightly-toolchain}} test -p hyperlight-host --no-default-features --features trace_guest,{{ if hypervisor == "mshv3" { "mshv3" } else { "kvm" } }} --tests -- --skip stress_test
 
     # examples: metrics, logging, tracing
     cargo +{{nightly-toolchain}} run --example metrics

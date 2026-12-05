@@ -600,10 +600,13 @@ pub(crate) mod tests {
         // The dummy guest halts only when it receives these values.
         let seed = 1234567890u64;
         let host_funcs = Arc::new(Mutex::new(FunctionRegistry::default()));
-        let guest_max_log_level = Some(tracing_core::LevelFilter::ERROR);
+        let tracing_config = hyperlight_common::trace::GuestTracingConfig {
+            event_level: hyperlight_common::log_level::GuestLogFilter::Error,
+            ..hyperlight_common::trace::GuestTracingConfig::OFF
+        };
 
         // Test the initialise method
-        vm.initialise(seed, &mut mem_mgr, &host_funcs, guest_max_log_level)
+        vm.initialise(seed, &mut mem_mgr, &host_funcs, tracing_config)
             .unwrap();
 
         Ok(())

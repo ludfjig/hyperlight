@@ -5,6 +5,11 @@ use std::cmp::max;
 use std::time::Duration;
 
 use hyperlight_common::log_level::GuestLogFilter;
+use hyperlight_common::trace::{
+    DEFAULT_BUFFER_SIZE as DEFAULT_TRACING_BUFFER_SIZE, MAX_BUFFER_SIZE as MAX_TRACING_BUFFER_SIZE,
+    MIN_BUFFER_SIZE as MIN_TRACING_BUFFER_SIZE,
+};
+use hyperlight_common::transport::MsgHeader;
 use hyperlight_common::virtq::G2H_LOWER_SLOT_SIZE;
 use hyperlight_common::vmem::PAGE_SIZE;
 #[cfg(target_os = "linux")]
@@ -118,6 +123,8 @@ pub enum MemoryResetStrategy {
     Discard,
 }
 
+pub use hyperlight_common::trace::GuestTracingDelivery;
+
 /// The complete set of configuration needed to create a Sandbox
 #[deprecated(
     since = "0.18.0",
@@ -155,13 +162,15 @@ pub struct SandboxConfiguration {
     /// How much writable memory to offer the guest
     scratch_size: usize,
     memory_reset_strategy: MemoryResetStrategy,
-    /// The maximum log level enabled for guest code execution.
-    ///
-    /// If unset, the level is determined from the `RUST_LOG` environment
-    /// variable, defaulting to [`LevelFilter::ERROR`] when no level is found.
+    /// The most verbose guest tracing output the sandbox sends. Unset turns it
+    /// off.
     /// Stored as the guest ABI's numeric log-filter value, with `u64::MAX`
     /// representing an unset value, to keep this `#[repr(C)]` struct FFI-safe.
-    max_guest_log_level: u64,
+    guest_tracing_level: u64,
+    /// When the guest sends its tracing output.
+    guest_tracing_delivery: GuestTracingDelivery,
+    /// Size of the guest tracing buffer in bytes.
+    guest_tracing_buffer_size: usize,
     /// Number of descriptors in the G2H virtqueue.
     g2h_queue_size: usize,
     /// Number of descriptors in the H2G virtqueue.
@@ -218,7 +227,7 @@ impl SandboxConfiguration {
     /// own range, so 16 is the portable limit across backends.
     #[cfg(target_arch = "x86_64")]
     pub const MAX_GUEST_MSRS: usize = defaults::MAX_GUEST_MSRS;
-    const MAX_GUEST_LOG_LEVEL_UNSET: u64 = u64::MAX;
+    const GUEST_TRACING_LEVEL_UNSET: u64 = u64::MAX;
 
     /// Create a new configuration for a sandbox with the given sizes.
     #[instrument(skip_all, parent = Span::current(), level= "Trace")]
@@ -232,7 +241,9 @@ impl SandboxConfiguration {
         Self {
             scratch_size,
             memory_reset_strategy: MemoryResetStrategy::default(),
-            max_guest_log_level: Self::MAX_GUEST_LOG_LEVEL_UNSET,
+            guest_tracing_level: Self::GUEST_TRACING_LEVEL_UNSET,
+            guest_tracing_delivery: GuestTracingDelivery::FlushWhenFull,
+            guest_tracing_buffer_size: DEFAULT_TRACING_BUFFER_SIZE as usize,
             g2h_queue_size: Self::DEFAULT_G2H_QUEUE_SIZE,
             h2g_queue_size: Self::DEFAULT_H2G_QUEUE_SIZE,
             g2h_buffer_size: Self::DEFAULT_G2H_BUFFER_SIZE,
@@ -390,20 +401,47 @@ impl SandboxConfiguration {
         self.memory_reset_strategy
     }
 
-    /// Sets the maximum log level for guest code execution.
+    /// Sets the most verbose guest events and spans the sandbox sends.
     ///
-    /// If not set, the level is determined from the `RUST_LOG` environment
-    /// variable, defaulting to [`LevelFilter::ERROR`] when no level is found.
+    /// Guest tracing output is off when unset or `OFF`. A `tracing` subscriber filters
+    /// it further.
     #[instrument(skip_all, parent = Span::current(), level= "Trace")]
-    pub fn set_max_guest_log_level(&mut self, log_level: LevelFilter) {
-        self.max_guest_log_level = GuestLogFilter::from(log_level).into();
+    pub(crate) fn set_guest_tracing_level(&mut self, level: LevelFilter) {
+        self.guest_tracing_level = GuestLogFilter::from(level).into();
     }
 
-    pub(crate) fn get_max_guest_log_level(&self) -> Option<LevelFilter> {
-        if self.max_guest_log_level == Self::MAX_GUEST_LOG_LEVEL_UNSET {
+    pub(crate) fn set_guest_tracing_delivery(&mut self, delivery: GuestTracingDelivery) {
+        self.guest_tracing_delivery = delivery;
+    }
+
+    pub(crate) fn set_guest_tracing_buffer_size(&mut self, size: usize) {
+        self.guest_tracing_buffer_size = size;
+    }
+
+    pub(crate) fn get_guest_tracing_delivery(&self) -> GuestTracingDelivery {
+        self.guest_tracing_delivery
+    }
+
+    /// The guest tracing buffer size, limited to fit one guest-to-host buffer
+    /// of `g2h_buffer_size` bytes. The sandbox layout gives that size, since
+    /// a restored snapshot can change it.
+    pub(crate) fn get_guest_tracing_buffer_size(&self, g2h_buffer_size: usize) -> u32 {
+        let fits = g2h_buffer_size.saturating_sub(MsgHeader::SIZE);
+        let size = self
+            .guest_tracing_buffer_size
+            .clamp(
+                MIN_TRACING_BUFFER_SIZE as usize,
+                MAX_TRACING_BUFFER_SIZE as usize,
+            )
+            .min(fits);
+        size as u32
+    }
+
+    pub(crate) fn get_guest_tracing_level(&self) -> Option<LevelFilter> {
+        if self.guest_tracing_level == Self::GUEST_TRACING_LEVEL_UNSET {
             None
         } else {
-            GuestLogFilter::try_from(self.max_guest_log_level)
+            GuestLogFilter::try_from(self.guest_tracing_level)
                 .ok()
                 .map(Into::into)
         }
@@ -554,9 +592,9 @@ mod tests {
     use super::SandboxConfiguration;
 
     #[test]
-    fn max_guest_log_level_defaults_to_none_and_round_trips_all_levels() {
+    fn guest_tracing_level_defaults_to_none_and_round_trips_all_levels() {
         let mut cfg = SandboxConfiguration::default();
-        assert_eq!(cfg.get_max_guest_log_level(), None);
+        assert_eq!(cfg.get_guest_tracing_level(), None);
 
         for level in [
             LevelFilter::OFF,
@@ -566,8 +604,8 @@ mod tests {
             LevelFilter::DEBUG,
             LevelFilter::TRACE,
         ] {
-            cfg.set_max_guest_log_level(level);
-            assert_eq!(cfg.get_max_guest_log_level(), Some(level));
+            cfg.set_guest_tracing_level(level);
+            assert_eq!(cfg.get_guest_tracing_level(), Some(level));
         }
     }
 

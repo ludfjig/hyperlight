@@ -3,9 +3,6 @@
 
 #![no_main]
 
-#[cfg(not(feature = "trace"))]
-compile_error!("feature `trace` must be enabled to correctly fuzz guest trace functionality");
-
 use std::sync::{Mutex, OnceLock};
 
 use hyperlight_host::func::{ParameterValue, ReturnType, ReturnValue};
@@ -13,8 +10,27 @@ use hyperlight_host::{Sandbox, SandboxBuilder};
 use hyperlight_testing::simple_guest_for_fuzzing_as_pathbuf;
 use libfuzzer_sys::arbitrary::Arbitrary;
 use libfuzzer_sys::{Corpus, fuzz_target};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
 
 static SANDBOX: OnceLock<Mutex<Sandbox>> = OnceLock::new();
+
+/// Enables all output, so the host decodes every guest span and event.
+struct EnableAll;
+
+impl Subscriber for EnableAll {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn event(&self, _: &Event<'_>) {}
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
 
 #[derive(Debug)]
 struct FuzzInput {
@@ -53,7 +69,9 @@ impl<'a> Arbitrary<'a> for FuzzInput {
 // Any unexpected errors from the guest should be reported.
 fuzz_target!(
     init: {
+        tracing::subscriber::set_global_default(EnableAll).unwrap();
         let sandbox = SandboxBuilder::from_file(simple_guest_for_fuzzing_as_pathbuf())
+            .guest_tracing_level(tracing::level_filters::LevelFilter::TRACE)
             .build()
             .unwrap();
 

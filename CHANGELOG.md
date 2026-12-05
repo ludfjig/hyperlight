@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add `Sandbox::block_on`, which runs a future on the calling thread and drives stream traffic and ready guest tasks until it completes. The future returns `Result<T, E>`, and sandbox failures convert into `E`. `InterruptHandle::kill()` ends the drive, and poisons the sandbox only when it interrupts the guest. `hyperlight_host::stream` re-exports the stream endpoints.
 * Add virtqueue `ChainBuilder::keep_free(n)`. `build` leaves `n` ring descriptors and pool slots free for later single-slot chains, or reports `Backpressure`.
 * Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
+* Add the `hyperlight-otel` crate to export guest spans and events to OpenTelemetry with mapped guest times.
+* Add `hyperlight_guest::transport::try_with_ctx` and the `hyperlight_common::trace` module with `GuestTracingConfig` and the guest tracing records.
+* Add `GuestTracingDelivery` with `FlushWhenFull`, `DropWhenFull` and `FlushEachEvent`, delivery setters on `SandboxBuilder` and `Sandbox`, `SandboxBuilder::guest_tracing_buffer_size`, `GUEST_EVENT_TARGET`, `GUEST_SPAN_TARGET`, and `GUEST_CALL_END_TARGET`.
+* Add a `hyperlight_guest::call_end` span that marks the end of each call with guest tracing output. `hyperlight-otel` releases the call's waiting events on it. Keep it enabled at the levels of guest tracing output.
 
 ### Changed
 * **Breaking:** `SandboxBuilder` queue methods and constants use
@@ -27,6 +31,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
 * `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
 * A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
+* Breaking: Turn guest tracing output off by default and stop reading `RUST_LOG` in `hyperlight-host`. Set `guest_tracing_level` per sandbox and filter guest tracing output with a `tracing` subscriber under `hyperlight_guest` and `hyperlight_guest::span`.
+* Breaking: Emit guest tracing output through `tracing` subscribers only. `log`-only loggers such as `env_logger` receive no guest tracing output.
+* Breaking: Unify guest `tracing`, `log`, and `hl_log` output into one guest pipeline. Snapshots use ABI 13. Rebuild guests and regenerate snapshots.
+* Breaking: Use the sandbox's own guest tracing level in sandboxes built from a snapshot. Unset means off.
+* Breaking: Send guest tracing output in batches at existing VM exits. Use `GuestTracingDelivery::FlushEachEvent` for one exit per event, or `DropWhenFull` to drop records that do not fit the buffer instead of sending early. The default guest buffer is 4080 bytes.
+* Breaking: Emit guest spans as span close events on `hyperlight_guest::span`, not to `opentelemetry::global`. `hyperlight-otel` exports guest fields as `hyperlight.guest.field.<key>` attributes.
+* Breaking: Parent guest events on `call-to-guest`, else the span current at guest entry. Drop the `guest_module` field and add `call_id`, `guest_target`, `guest_span_id`, `guest_span`, `unix_ns`, and `fields`.
+* Breaking: Drop the level prefix from `hl_log` messages.
+* Breaking: Always install the guest's global `tracing` subscriber in `hyperlight-guest-bin`. Guest code cannot install its own.
+* Breaking: Replace the guest `log` logger with a bridge into the guest tracing recorder.
+* Breaking: Remove the `call-to-host` span.
+* Breaking: Make `call-to-guest` a `TRACE` span that exists while a sandbox level is set, with `call_id` and `function` fields. It also wraps initialization.
+* Breaking: Lower the guest `call_guest_function` span from `INFO` to `TRACE`, and remove the `generic_init` and `internal_dispatch_function` guest spans.
+* Breaking: Omit `guest_file` and `guest_line` when unknown, instead of sending `"Unknown"` and `0`.
+* Breaking: Cut guest messages and field values at 4 KiB and names at 256 bytes, then escape control characters. Cut an event or span open larger than the guest buffer to fit, dropping its fields. Drop larger span field updates.
+* Breaking: Keep at most 1024 guest spans, 1 MiB of guest span data, and 64 fields per record and per span per call. Record at most 1024 live guest spans, nested at most 256 deep.
+* Breaking: Rename `MsgKind::Log` to `MsgKind::Tracing`. Replace `GuestContext::emit_log` with `send_tracing`, which takes a batch of guest tracing records and a `deferred` flag. Pass `GuestTracingConfig` at guest entry and in the guest tracing config scratch slot.
+* Breaking: Rename `SCRATCH_TOP_GUEST_LOG_LEVEL_OFFSET` to `SCRATCH_TOP_GUEST_TRACING_CONFIG_OFFSET` and `hyperlight_guest::layout::guest_log_level_gva` to `guest_tracing_config_gva`. Replace `log_level::GUEST_LOG_FILTER_UPDATE_PENDING` with `trace::GuestTracingConfig::UPDATE_PENDING`.
+* Drop guest tracing output that fails to send and count it, instead of panicking the guest.
+* Map guest counter readings to Unix time. Read the counter rate from the hypervisor on x86_64 and from `CNTFRQ_EL0` on aarch64. Add guest spans on aarch64.
+* Drop malformed guest tracing output with the rest of its batch and continue the call, instead of failing it.
+* Emit guest tracing output published before an abort or cancellation, and close open guest spans with `incomplete = true`. Flush buffered guest tracing output on panic, abort, and unhandled exceptions when the guest heap lock is free.
+* Lower the spans on `Sandbox::call` and the other guest call methods from `INFO` to `TRACE`.
+* Report dropped guest tracing output with one guest event per call, at `DEBUG` in `DropWhenFull` when all losses are in the guest, and at `WARN` otherwise.
+* Compile the guest tracing recorder into every guest. Release guests grow by 24 to 31 KB.
+
+### Removed
+* Breaking: Rename `SandboxBuilder::guest_log_level`, `SandboxBuilder::get_guest_log_level`, and `Sandbox::log_level` to `guest_tracing_level`, `get_guest_tracing_level`, and `Sandbox::set_guest_tracing_level`.
+* Breaking: Remove `set_max_guest_log_level` from the deprecated `SandboxConfiguration` and `UninitializedSandbox`. Use `SandboxBuilder::guest_tracing_level` or `Sandbox::set_guest_tracing_level`.
+* Breaking: Remove `opentelemetry` and `tracing-opentelemetry` from the normal dependencies of `hyperlight-host`. Use `hyperlight-otel` for OpenTelemetry export.
+* Breaking: Remove the `trace_guest` Cargo feature from `hyperlight-host`, `hyperlight-guest`, `hyperlight-guest-bin`, and `hyperlight-common`. Remove it from your feature lists. Set `guest_tracing_level` to enable guest spans.
+* Breaking: Remove the `hyperlight_guest_bin::guest_logger` module, including `log_message`. Use the `log` or `tracing` macros.
+* Breaking: Remove `OutBAction::TraceBatch`.
+* Breaking: Replace the public API of `hyperlight-guest-tracing` and remove its `trace` feature. Remove the `guest_log_data`, `guest_log_level` and `guest_trace_data` modules of `hyperlight-common`.
 
 ## [v0.20.0] - 2026-12-09
 

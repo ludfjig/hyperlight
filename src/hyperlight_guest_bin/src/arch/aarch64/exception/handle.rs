@@ -237,6 +237,7 @@ pub(super) extern "C" fn handle_exception(
     }
 
     // Die with some diagnostic information
+    hyperlight_guest_tracing::flush_on_abort();
     let elr = unsafe { mrs!(ELR_EL1) };
     let insn_bytes = unsafe { (elr as *const [u8; 8]).read_volatile() };
     // amd64 provides the exception vector as the first byte of the

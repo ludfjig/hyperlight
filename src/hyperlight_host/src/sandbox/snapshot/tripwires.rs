@@ -19,7 +19,7 @@ use super::file::{
     MT_CONFIG_CURRENT, MT_SNAPSHOT_CURRENT, OCI_LAYOUT_VERSION, SNAPSHOT_ABI_VERSION,
 };
 
-const EXPECTED_ABI_VERSION: u32 = 12;
+const EXPECTED_ABI_VERSION: u32 = 13;
 const EXPECTED_MT_CONFIG: &str = "application/vnd.hyperlight.snapshot.config.v6+json";
 const EXPECTED_MT_SNAPSHOT: &str = "application/vnd.hyperlight.snapshot.memory.v2";
 const EXPECTED_OCI_LAYOUT_VERSION: &str = "1.0.0";
@@ -48,8 +48,6 @@ const _: () = {
     use hyperlight_common::outb::OutBAction;
     abi_assert!(OutBAction::Abort as u16 == 102);
     abi_assert!(OutBAction::DebugPrint as u16 == 103);
-    #[cfg(feature = "trace_guest")]
-    abi_assert!(OutBAction::TraceBatch as u16 == 104);
     #[cfg(feature = "mem_profile")]
     abi_assert!(OutBAction::TraceMemoryAlloc as u16 == 105);
     #[cfg(feature = "mem_profile")]
@@ -74,7 +72,7 @@ const _: () = {
     abi_assert!(MsgKind::Request as u8 == 0x01);
     abi_assert!(MsgKind::Response as u8 == 0x02);
     abi_assert!(MsgKind::Stream as u8 == 0x03);
-    abi_assert!(MsgKind::Log as u8 == 0x06);
+    abi_assert!(MsgKind::Tracing as u8 == 0x06);
 };
 
 const _: () = {

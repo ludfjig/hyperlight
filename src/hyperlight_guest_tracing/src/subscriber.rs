@@ -1,49 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
-extern crate alloc;
 
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::borrow::Cow;
 
-use hyperlight_common::log_level::GuestLogFilter;
-use spin::Mutex;
-use tracing_core::span::{Attributes, Id, Record};
-use tracing_core::subscriber::Subscriber;
-use tracing_core::{Event, Interest, LevelFilter, Metadata};
+use hyperlight_common::trace::GuestRecord;
+use tracing_core::span::{Attributes, Current, Id, Record};
+use tracing_core::subscriber::{Interest, Subscriber};
+use tracing_core::{Dispatch, Event, LevelFilter, Metadata};
 
-use crate::state::GuestState;
+use crate::state::{self, EventRecord};
+use crate::visitor::FieldsVisitor;
+use crate::{EVENT_LEVEL, SPAN_LEVEL, level_enabled, level_filter, now};
 
-/// The subscriber is used to collect spans and events in the guest.
-pub(crate) struct GuestSubscriber {
-    /// Internal state that holds the spans and events
-    /// Protected by a Mutex for inner mutability
-    /// A reference to this state is stored in a static variable
-    /// so it can be accessed from the guest tracing API
-    state: Arc<Mutex<GuestState>>,
-    /// Maximum log level to record
-    max_log_level: AtomicU64,
-}
+/// ID given to a span that is not recorded.
+const UNTRACKED: u64 = u64::MAX;
 
-impl GuestSubscriber {
-    /// Creates a new `GuestSubscriber` with the given guest start TSC and maximum log level
-    pub(crate) fn new(guest_start_tsc: u64, filter: LevelFilter) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(GuestState::new(guest_start_tsc))),
-            max_log_level: AtomicU64::new(u64::from(GuestLogFilter::from(filter))),
-        }
-    }
+struct GuestSubscriber;
 
-    /// Returns whether the filter changed.
-    pub(crate) fn set_max_log_level(&self, filter: LevelFilter) -> bool {
-        let filter = u64::from(GuestLogFilter::from(filter));
-        self.max_log_level.swap(filter, Ordering::Relaxed) != filter
-    }
-
-    /// Returns a reference to the internal state of the subscriber
-    /// This is used to access the spans and events collected by the subscriber
-    pub(crate) fn state(&self) -> &Arc<Mutex<GuestState>> {
-        &self.state
-    }
+pub(crate) fn install() {
+    let _ = tracing_core::dispatcher::set_global_default(Dispatch::new(GuestSubscriber));
 }
 
 impl Subscriber for GuestSubscriber {
@@ -55,182 +30,119 @@ impl Subscriber for GuestSubscriber {
         }
     }
 
-    fn enabled(&self, md: &Metadata<'_>) -> bool {
-        let Ok(filter) = GuestLogFilter::try_from(self.max_log_level.load(Ordering::Relaxed))
-        else {
-            return false;
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        let filter = if metadata.is_span() {
+            &SPAN_LEVEL
+        } else {
+            &EVENT_LEVEL
         };
-        md.level() <= &LevelFilter::from(filter)
+        level_enabled(filter, metadata.level())
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(level_filter(&EVENT_LEVEL).max(level_filter(&SPAN_LEVEL)))
     }
 
     fn new_span(&self, attrs: &Attributes<'_>) -> Id {
-        // We want to protect against re-entrancy issues produced by tracing code that locks
-        // the state and then causes an exception that tries to lock the state again.
-        //
-        // For example:
-        // - 1. A span is created, locking the state
-        // - 2. An exception occurs while the span is being created (e.g. not enough memory, etc.)
-        // - 3. The exception handler uses the tracing API to send the trace data to the host
-        // or just create spans/events for logging purposes.
-        // - 4. The tracing API tries to lock the state again, causing a deadlock.
-        // To avoid this, we use try_lock and if we cannot acquire the lock, we panic to signal
-        // the issue.
-        let mut state = self
-            .state
-            .try_lock()
-            .expect("guest_tracing: Unable to lock guest tracing state in `new_span`");
-
-        state.new_span(attrs)
+        let mut visitor = FieldsVisitor::span();
+        attrs.record(&mut visitor);
+        let metadata = attrs.metadata();
+        let id = state::recording(|state| {
+            let id = state.alloc_id(metadata)?;
+            let parent_id = if attrs.is_contextual() {
+                state.current_span()
+            } else {
+                attrs.parent().map(Id::into_u64)
+            };
+            state.push(&GuestRecord::SpanOpen {
+                id,
+                parent_id,
+                level: (*metadata.level()).into(),
+                counter: now(),
+                name: Cow::Borrowed(metadata.name()),
+                target: Cow::Borrowed(metadata.target()),
+                fields: visitor.fields,
+            });
+            Some(id)
+        });
+        // An unrecorded span still needs a valid ID for its handle.
+        Id::from_u64(id.flatten().unwrap_or(UNTRACKED))
     }
-    fn record(&self, id: &Id, values: &Record<'_>) {
-        // We want to protect against re-entrancy issues produced by tracing code that locks
-        // the state and then causes an exception that tries to lock the state again.
-        //
-        // For example:
-        // - 1. A span is created, locking the state
-        // - 2. An exception occurs while the span is being created (e.g. not enough memory, etc.)
-        // - 3. The exception handler uses the tracing API to send the trace data to the host
-        // or just create spans/events for logging purposes.
-        // - 4. The tracing API tries to lock the state again, causing a deadlock.
-        // To avoid this, we use try_lock and if we cannot acquire the lock, we panic to signal
-        // the issue.
-        let mut state = self
-            .state
-            .try_lock()
-            .expect("guest_tracing: Unable to lock guest tracing state in `record`");
 
-        state.record(id, values)
+    fn record(&self, span: &Id, values: &Record<'_>) {
+        let id = span.into_u64();
+        if id == UNTRACKED {
+            return;
+        }
+        match state::with_state(|state| state.is_live(id)) {
+            Some(true) => {}
+            Some(false) => return,
+            None => return crate::count_dropped(),
+        }
+        let mut visitor = FieldsVisitor::span();
+        values.record(&mut visitor);
+        state::recording(|state| {
+            state.push(&GuestRecord::SpanFields {
+                id,
+                fields: visitor.fields,
+            })
+        });
     }
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        // We want to protect against re-entrancy issues produced by tracing code that locks
-        // the state and then causes an exception that tries to lock the state again.
-        //
-        // For example:
-        // - 1. A span is created, locking the state
-        // - 2. An exception occurs while the span is being created (e.g. not enough memory, etc.)
-        // - 3. The exception handler uses the tracing API to send the trace data to the host
-        // or just create spans/events for logging purposes.
-        // - 4. The tracing API tries to lock the state again, causing a deadlock.
-        // To avoid this, we use try_lock and if we cannot acquire the lock, we panic to signal
-        // the issue.
-        let mut state = self
-            .state
-            .try_lock()
-            .expect("guest_tracing: Unable to lock guest tracing state in `event`");
-
-        state.event(event)
-    }
-
-    fn enter(&self, id: &Id) {
-        // We want to protect against re-entrancy issues produced by tracing code that locks
-        // the state and then causes an exception that tries to lock the state again.
-        //
-        // For example:
-        // - 1. A span is created, locking the state
-        // - 2. An exception occurs while the span is being created (e.g. not enough memory, etc.)
-        // - 3. The exception handler uses the tracing API to send the trace data to the host
-        // or just create spans/events for logging purposes.
-        // - 4. The tracing API tries to lock the state again, causing a deadlock.
-        // To avoid this, we use try_lock and if we cannot acquire the lock, we panic to signal
-        // the issue.
-        let mut state = self
-            .state
-            .try_lock()
-            .expect("guest_tracing: Unable to lock guest tracing state in `enter`");
-
-        state.enter(id)
-    }
-
-    fn exit(&self, id: &Id) {
-        // We want to protect against re-entrancy issues produced by tracing code that locks
-        // the state and then causes an exception that tries to lock the state again.
-        //
-        // For example:
-        // - 1. A span is created, locking the state
-        // - 2. An exception occurs while the span is being created (e.g. not enough memory, etc.)
-        // - 3. The exception handler uses the tracing API to send the trace data to the host
-        // or just create spans/events for logging purposes.
-        // - 4. The tracing API tries to lock the state again, causing a deadlock.
-        // To avoid this, we use try_lock and if we cannot acquire the lock, we panic to signal
-        // the issue.
-        let mut state = self
-            .state
-            .try_lock()
-            .expect("guest_tracing: Unable to lock guest tracing state in `exit`");
-
-        state.exit(id)
-    }
-
-    fn try_close(&self, id: Id) -> bool {
-        // We want to protect against re-entrancy issues produced by tracing code that locks
-        // the state and then causes an exception that tries to lock the state again.
-        //
-        // For example:
-        // - 1. A span is created, locking the state
-        // - 2. An exception occurs while the span is being created (e.g. not enough memory, etc.)
-        // - 3. The exception handler uses the tracing API to send the trace data to the host
-        // or just create spans/events for logging purposes.
-        // - 4. The tracing API tries to lock the state again, causing a deadlock.
-        // To avoid this, we use try_lock and if we cannot acquire the lock, we panic to signal
-        // the issue.
-        let mut state = self
-            .state
-            .try_lock()
-            .expect("guest_tracing: Unable to lock guest tracing state in `try_close`");
-
-        state.try_close(id)
-    }
-
-    fn record_follows_from(&self, _span: &Id, _follows: &Id) {
-        // no-op: we don't track follows-from relationships
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use tracing_core::metadata::LevelFilter;
-    use tracing_core::subscriber::Subscriber;
-
-    use super::GuestSubscriber;
-
-    #[test]
-    fn filter_can_be_updated() {
-        let subscriber = GuestSubscriber::new(0, LevelFilter::ERROR);
-        let metadata = tracing_core::metadata! {
-            name: "event",
-            target: "test",
-            level: tracing_core::Level::INFO,
-            fields: &[],
-            callsite: &CALLSITE,
-            kind: tracing_core::metadata::Kind::EVENT,
+        let mut visitor = FieldsVisitor::event();
+        event.record(&mut visitor);
+        let metadata = event.metadata();
+        let parent = if event.is_contextual() {
+            None
+        } else {
+            Some(event.parent().map(Id::into_u64))
         };
-
-        assert!(!subscriber.enabled(&metadata));
-        subscriber.set_max_log_level(LevelFilter::INFO);
-        assert!(subscriber.enabled(&metadata));
+        state::record_event(
+            EventRecord {
+                level: (*metadata.level()).into(),
+                parent,
+                target: metadata.target(),
+                file: metadata.file(),
+                line: metadata.line(),
+                message: visitor.message,
+                fields: visitor.fields,
+            },
+            now(),
+        );
     }
 
-    #[test]
-    fn callsite_interest_tracks_filter_updates() {
-        let subscriber = GuestSubscriber::new(0, LevelFilter::ERROR);
-        assert!(subscriber.register_callsite(&CALLSITE_METADATA).is_never());
-
-        subscriber.set_max_log_level(LevelFilter::TRACE);
-        assert!(subscriber.register_callsite(&CALLSITE_METADATA).is_always());
-
-        subscriber.set_max_log_level(LevelFilter::ERROR);
-        assert!(subscriber.register_callsite(&CALLSITE_METADATA).is_never());
+    fn enter(&self, span: &Id) {
+        state::with_state(|state| state.enter(span.into_u64()));
     }
 
-    static CALLSITE: tracing_core::callsite::DefaultCallsite =
-        tracing_core::callsite::DefaultCallsite::new(&CALLSITE_METADATA);
-    static CALLSITE_METADATA: tracing_core::Metadata<'static> = tracing_core::metadata! {
-        name: "event",
-        target: "test",
-        level: tracing_core::Level::INFO,
-        fields: &[],
-        callsite: &CALLSITE,
-        kind: tracing_core::metadata::Kind::EVENT,
-    };
+    fn exit(&self, span: &Id) {
+        state::with_state(|state| state.exit(span.into_u64()));
+    }
+
+    fn clone_span(&self, span: &Id) -> Id {
+        state::with_state(|state| state.clone_span(span.into_u64()));
+        span.clone()
+    }
+
+    fn current_span(&self) -> Current {
+        state::with_state(|state| state.current()).unwrap_or_else(Current::none)
+    }
+
+    fn try_close(&self, span: Id) -> bool {
+        let id = span.into_u64();
+        if id == UNTRACKED {
+            return false;
+        }
+        state::recording(|state| {
+            let closed = state.release(id);
+            if closed {
+                state.push(&GuestRecord::SpanClose { id, counter: now() });
+            }
+            closed
+        })
+        .unwrap_or(false)
+    }
 }

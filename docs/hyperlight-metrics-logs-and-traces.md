@@ -32,13 +32,15 @@ We might consider enabling these metrics by default in the future.
 
 Hyperlight provides logs using the Rust [tracing crate](https://docs.rs/tracing/latest/tracing/) with the [`log` feature](https://docs.rs/tracing/latest/tracing/#crate-feature-flags) enabled. This means log events can be consumed by any Rust logger implementation compatible with the [log crate](https://docs.rs/log/latest/log/). To consume logs, the host application must provide a logger implementation either by using the `set_logger` function directly or using a logger implementation that is compatible with the log crate.
 
-For an example that uses the `env_logger` crate, see the [examples/logging](../src/hyperlight_host/examples/logging) directory. By default, the `env_logger` crate will only log messages at the `error` level or higher. To see all log messages, set the `RUST_LOG` environment variable to `debug`.
+Guest tracing output reaches `tracing` subscribers only, not `log` loggers such as `env_logger`. See [Guest tracing output](#guest-tracing-output).
+
+For an example that prints host and guest log messages with `tracing_subscriber::fmt`, see the [examples/logging](../src/hyperlight_host/examples/logging) directory.
 
 Hyperlight also provides tracing capabilities (see below for more details), if no trace subscriber is registered, trace records will be emitted as log records, using the `log` feature of the [tracing crate](https://docs.rs/tracing/latest/tracing/#crate-feature-flags).
 
 ## Tracing
 
-Tracing spans are created for any call to a public API and the parent span will be set to the current span in the host if one exists, the level of the span is set to `info`. The span will be closed when the call returns. Any Result that contains an error variant will be logged as an error event. In addition to the public APIs, all internal functions are instrumented with trace spans at the `trace` level, therefore in order to see full trace information, the trace level should be enabled.
+Tracing spans are created for any call to a public API and the parent span will be set to the current span in the host if one exists, the level of the span is set to `info`. Guest call methods such as `Sandbox::call` use `trace`. The span will be closed when the call returns. Any Result that contains an error variant will be logged as an error event. In addition to the public APIs, all internal functions are instrumented with trace spans at the `trace` level, therefore in order to see full trace information, the trace level should be enabled.
 
 Hyperlight provides tracing using the Rust [tracing crate](https://docs.rs/tracing/0.1.37/tracing/), and can be consumed by any Rust trace subscriber implementation(see[here](https://docs.rs/tracing/latest/tracing/index.html#related-crates) for some examples). When no tracing subscriber is set, trace events are automatically forwarded to the `log` facade via the `log` feature of the `tracing` crate, so consumers using only a `log` logger will still receive these events.
 
@@ -67,13 +69,13 @@ In the [examples/tracing-otlp](../src/hyperlight_host/examples/tracing-otlp) dir
 #### Linux
 
 ```bash
-RUST_LOG='none,hyperlight_host=info,tracing=info' cargo run --example tracing-otlp
+RUST_LOG='none,hyperlight_host=info,hyperlight_guest=info,tracing=info' cargo run --example tracing-otlp
 ```
 
 #### Windows
 
 ```powershell
-$env:RUST_LOG='none,hyperlight_host=info,tracing=info';cargo run --example tracing-otlp
+$env:RUST_LOG='none,hyperlight_host=info,hyperlight_guest=info,tracing=info';cargo run --example tracing-otlp
 ```
 
 The sample will run and generate trace data until any key is pressed.
@@ -94,74 +96,115 @@ Once the container or the exe is running, the trace output can be viewed in the 
 
 ## Guest Tracing, Unwinding, and Memory Profiling
 
-Hyperlight provides advanced observability features for guest code running inside micro virtual machines. You can enable guest-side tracing, stack unwinding, and memory profiling using the `trace_guest` and `mem_profile` features. This section explains how to build, run, and inspect guest traces.
+Guest tracing output is part of every guest and is controlled at runtime. Memory profiling with stack unwinding needs the `mem_profile` Cargo feature on the host and guest.
 
-The following features are available for guest tracing:
-- `trace_guest`: Enables tracing for guest code, capturing function calls and execution time.
-- `mem_profile`: Enables memory profiling for guest code with stack unwinding, capturing memory allocations and usage.
+### Guest tracing output
 
-### Building a Guest with Tracing Support
+Guest tracing output is off by default. Hyperlight does not read `RUST_LOG`. Guest tracing output appears only when both the sandbox tracing level and the embedder's `tracing` subscriber filter allow it.
 
-To build a guest with tracing enabled, use the following commands:
+Enable guest tracing output per sandbox with `LevelFilter`:
 
-```bash
-just build-rust-guests debug trace_guest
-just move-rust-guests debug
+* `SandboxBuilder::guest_tracing_level`
+* `Sandbox::set_guest_tracing_level`. The level applies to later calls and survives snapshot restore.
+
+Setting `LevelFilter::OFF` turns guest tracing output off.
+
+```rust
+use hyperlight_host::SandboxBuilder;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::EnvFilter;
+
+// Mute guest span close events so `fmt` prints guest events only.
+let filter = EnvFilter::new("info,hyperlight_guest::span=off");
+tracing_subscriber::fmt().with_env_filter(filter).init();
+
+let mut sandbox = SandboxBuilder::from_file(guest_path)
+    .guest_tracing_level(LevelFilter::INFO)
+    .build()?;
 ```
 
-This builds the guest binaries with the `trace_guest` feature enabled and move them to the appropriate location for use by the host.
+#### Targets and fields
 
-**NOTE**: To enable the tracing in your application you need to use the `trace_guest` feature on the `hyperlight-guest-bin` and `hyperlight-guest` crates.
+Guest tracing output uses three fixed targets, exported from `hyperlight-host` as `GUEST_EVENT_TARGET`, `GUEST_SPAN_TARGET` and `GUEST_CALL_END_TARGET`:
 
-### Running a Hyperlight Example with Guest Tracing
+* `hyperlight_guest`: guest events from guest `tracing` macros, `log` macros, and C `hl_log`.
+* `hyperlight_guest::span`: guest span close events, emitted at call end with `parent: None`, parents before children.
+* `hyperlight_guest::call_end`: one span with field `call_id` that opens and closes after a call's other guest tracing output, at the most severe level of that output. Exporters such as `hyperlight-otel` release the call on it. `fmt` prints spans only on request.
 
-Once the guest is built, you can run a Hyperlight example with guest tracing enabled. For example:
+`EnvFilter` matches targets by prefix. `hyperlight_guest=off` mutes all three targets. `hyperlight_guest::span=off` mutes guest spans while keeping guest events.
 
-```bash
-RUST_LOG="info,hyperlight_host::sandbox=info,hyperlight_guest=trace,hyperlight_guest_bin=trace" cargo run --example tracing-otlp --features trace_guest
+While a sandbox tracing level is set, `hyperlight-host` wraps each guest call and initialization in a `TRACE` span named `call-to-guest` with fields `call_id` and `function`. Guest events use `call-to-guest` as their parent when it is enabled, else the span current at guest entry. With neither, guest events are root events and print with no span prefix in `fmt`.
+
+With streams, each progress turn of `Sandbox::block_on` is its own call, with its own `call_id` and no `function`. A guest span open at the end of a turn closes with `incomplete = true`, and a stream task that holds it records later events with no `guest_span_id`. Use spans that end within one poll, or an application field, to follow a task across turns. With `call-to-guest` disabled and the `drive` span of `block_on` enabled, progress turn output parents on `drive`.
+
+Event fields on `hyperlight_guest`:
+
+* `call_id`: process-local ID of the guest call.
+* `guest_target`: target reported by guest code.
+* `guest_file`, `guest_line`: source location, when present.
+* `guest_span_id`: call-local ID of the enclosing guest span, when known and enabled.
+* `guest_span`: names of the enclosing guest span and its ancestors, outermost first, such as `"handle:parse"`. A path past 1 KiB ends in `...`. Its format is not stable.
+* `unix_ns`: mapped guest timestamp in Unix nanoseconds. The host gets the guest counter rate from the hypervisor on x86_64 and from `CNTFRQ_EL0` on aarch64. If it cannot, it logs one warning and guest times are absent.
+* `fields`: JSON object with string values, absent when empty.
+
+Span close fields on `hyperlight_guest::span`:
+
+* `call_id`, `guest_span_id`, `guest_parent_id`.
+* `name`, `guest_target`.
+* `start_unix_ns`, `end_unix_ns`: mapped guest timestamps in Unix nanoseconds, absent without guest times.
+* `fields`: JSON object with string values, absent when empty. The last value for a repeated key wins.
+* `incomplete`: `true` when the span was still open at call end.
+
+#### Delivery and buffer size
+
+`GuestTracingDelivery` controls when the guest sends buffered records:
+
+* `GuestTracingDelivery::FlushWhenFull` is the default. The guest buffers records on its heap and flushes with a VM exit when the buffer fills. It also flushes before host function calls, at call end, and on panic, abort, and unhandled exceptions when the guest heap lock is free. A call whose output fits costs no extra VM exit, except before a host call that returns `String`, `VecBytes`, or `ByteChunks`, when the queue cannot hold both the output and the next message, and at the end of initialization.
+* `GuestTracingDelivery::DropWhenFull` works like `FlushWhenFull`, but a record that does not fit the buffer is dropped and counted, so a full buffer never costs a VM exit.
+* `GuestTracingDelivery::FlushEachEvent` flushes with a VM exit after each guest event, with any span records waiting in the buffer. Set it at build time or at runtime with `Sandbox::set_guest_tracing_delivery` to repeat a failing call. `FlushEachEvent` does not guarantee a crash tail on asynchronous host kill or timeout.
+
+Configure the guest buffer size with `SandboxBuilder::guest_tracing_buffer_size`. The default is 4080 bytes, matching one 4 KiB guest-to-host buffer minus its header. The host clamps the size to the sandbox's guest-to-host buffer geometry.
+
+#### Guest code
+
+Rust guests should use `tracing` macros such as `info!`, `span!`, and `#[instrument]` for events and spans. Libraries that use `log` and C guests that call `hl_log` emit guest events through the same pipeline. `hyperlight-guest-bin` installs the guest subscriber and logger automatically.
+
+#### Limits and trust boundary
+
+Guest tracing output is untrusted. The host enforces the sandbox tracing level on every record, escapes control characters in all guest text including field names and values, and clamps mapped guest timestamps to the host's monotonic call window. Malformed guest tracing output is dropped and the call continues. The host cuts messages and field values at 4 KiB and names at 256 bytes. Per call, it keeps at most 1024 guest spans and 1 MiB of span names, targets and fields, and at most 64 fields per record and per span. The guest records at most 1024 live spans, nested at most 256 deep. Events per call are unbounded. A record larger than the guest buffer is cut to fit and loses its fields. When records are dropped, the host emits at most one event on `hyperlight_guest` per call, at `DEBUG` in `DropWhenFull` when all losses are in the guest, and at `WARN` otherwise.
+
+### Exporting guest spans to OpenTelemetry
+
+The `hyperlight-otel` crate turns guest span close events and guest events into OpenTelemetry spans and span events with mapped guest times, using an explicit `opentelemetry::trace::Tracer`. `hyperlight-host` has no OpenTelemetry in its normal dependencies.
+
+Use `hyperlight_otel::wrap` when combining with `tracing-opentelemetry`. It hides `hyperlight_guest` events from the wrapped layer so each guest event exports once and guest `ERROR` events never mark host spans as failed. Use `hyperlight_otel::layer` only when `tracing-opentelemetry` is absent.
+
+```rust
+use opentelemetry::trace::TracerProvider as _;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+let tracer = provider.tracer("app");
+let otel_layer = hyperlight_otel::wrap(
+    tracing_opentelemetry::layer().with_tracer(tracer.clone()),
+    tracer,
+);
+
+tracing_subscriber::registry()
+    .with(EnvFilter::new("info,hyperlight_guest=trace"))
+    .with(otel_layer)
+    .init();
 ```
 
-This will execute the `tracing-otlp` example, loading the guest with tracing enabled.
-During execution, trace data will be collected on the host and exported as `opentelemetry` spans/events.
+OpenTelemetry placement rules:
 
-You can set up a collector to gather all the traces and inspect the traces from both host and guests.
-
-Due to the nature of execution inside a Sandbox, on a call basis, the guest tracing sets up a stack of spans to keep track of the correct parents for the incoming
-guest spans.
-We start with `call-to-guest` which contains all the spans coming from a guest. Additionally, for each exit into the host, we add another layer marking it with
-a `call-to-host` span to follow the execution in the host and correctly set it as a child of the active span in the guest.
-This logic simulates the propagation of `Opentelemetry` context that is usually done between two services, but cannot be done here seamlessly because the guest side
-runs `no_std` which `opentelemetry` doesn't know.
-
-#### How it works
-
-##### Guest
-
-When the guest starts executing the `entrypoint` function, it receives a `max_log_level` parameter that tells the guest what kind of logging level is expected from it.
-
-The `trace_guest` logic takes advantage of this parameter and when the `max_log_level` is `trace`, it allocates a custom made `GuestSubscriber` that implements the `Subscriber`
-trait from `tracing_core` that allows defining a subscriber for the `tracing` crate to handle new spans and events.
-
-This custom subscriber stores the spans and events in a buffer initialized only when tracing is enabled. For each new span and event, a method is called on the custom subscriber which not only stores the data, but also keeps track of the hierarchy and dependencies between the other spans/events.
-**NOTE**: The spans/events attributes are truncated to fit in the allocated buffer.
-
-The guest log level can be configured when building a sandbox and overridden
-for an initialized sandbox with `Sandbox::log_level`. The override
-applies to later guest calls and is reapplied after snapshot restore.
-
-When the storage space is filled, the guest triggers a VM Exit that sends the guest pointers to the host. The host can access the guest memory, get the data and parse it to create the `spans` and `events` using the `opentelemetry` crate which allows specifying the starting and ending timestamps
-which are captured in the guest using the `TSC`.
-
-To improve performance, each OUT exit also carries any pending trace data. The guest sets `r8` to the `TraceBatch` marker, with the buffer pointer in `r9` and its length in `r10`. It clears `r8` after the exit, so each batch is reported once.
-
-##### Host
-
-On each OUT exit, the host checks `r8` for the `TraceBatch` marker. Other exits carry no trace data.
-If tracing data is found, the host starts parsing it and reconstructing a tree which represents the spans hierarchy.
-
-Additionally, the host also adds new children `span`s to the guest's reported active span, emphasizing the spans created on the host as a result of a temporary VM Exit. This helps visualize a call into the guest with context propagated across the VM boundary.
-
-The host creates `opentelemetry` spans and events for each guest span and event reported.
+* Root guest spans nest under `call-to-guest` when enabled, else the span current at guest entry. With neither, each root guest span starts a new trace. When a per-layer filter hides that parent from the layer, its nearest visible ancestor takes its place. For a call with no guest event inside a guest span, the layer uses the span current at call end. A host function that leaves a span entered after it returns changes that span.
+* Guest tracing output is skipped while the current OpenTelemetry context suppresses telemetry.
+* Guest events attach to their guest span with mapped guest time. Events outside any exported guest span attach to the call parent span. With neither an exported guest span nor a recording call parent, events are not exported.
+* The layer must see `hyperlight_guest::span` at the same levels as `hyperlight_guest`. A waiting event whose span close never arrives attaches to the call parent at the `hyperlight_guest::call_end` span, in arrival order. Keep that target enabled at the levels of guest tracing output, even when span closes are filtered. Without it, the event attaches when the call parent closes, or when the thread sends output for a later call after a span close of its call arrived.
+* Waiting events are capped at 8 MiB per layer, set with `with_max_pending_bytes`. Past it, other calls' waiting events go to their call parents, ended calls first, then oldest. Those calls keep their state. An event that does not fit beside its own call's waiting events goes to its call parent at once. The layer keeps state for at most 1024 calls. A new call past that releases the oldest ended call, else the oldest call.
+* Guest fields export as `hyperlight.guest.field.<key>`. OpenTelemetry SDK span limits apply to guest attributes and events.
 
 ### Inspecting Guest memory Trace Files (for mem_profile)
 
@@ -181,9 +224,12 @@ This command will list the stack frames and tracing information captured during 
 cargo run -p trace_dump ./src/tests/rust_guests/bin/debug/simpleguest ./trace/<UUID>.trace list_frames
 ```
 
-You can use the `mem_profile` additional feature by enabling them during the build and run steps.
+To record a trace file, build the guests with `mem_profile`, then run the host with the same feature:
 
-> **Note:** Make sure to follow the build and run steps in order, and ensure that the guest binaries are up to date before running the host example.
+```bash
+just build-rust-guests debug mem_profile
+just move-rust-guests debug
+```
 
 ## System Prerequisites for `trace_dump`
 

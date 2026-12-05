@@ -1697,6 +1697,7 @@ dependencies = [
  "hyperlight-host",
  "hyperlight-testing",
  "libfuzzer-sys",
+ "tracing",
 ]
 
 [[package]]
@@ -1721,7 +1722,6 @@ dependencies = [
  "hyperlight-guest-tracing",
  "hyperlight-libc",
  "linkme",
- "log",
  "spin",
  "talc",
  "tracing",
@@ -1742,8 +1742,8 @@ name = "hyperlight-guest-tracing"
 version = "0.20.0"
 dependencies = [
  "hyperlight-common",
+ "log",
  "spin",
- "tracing",
  "tracing-core",
 ]
 
@@ -1764,7 +1764,6 @@ dependencies = [
  "crossbeam-channel",
  "crossbeam-queue",
  "elfcore",
- "env_logger",
  "fallible-iterator",
  "framehop",
  "gdbstub",
@@ -1773,7 +1772,7 @@ dependencies = [
  "hex",
  "hyperlight-common",
  "hyperlight-component-macro",
- "hyperlight-guest-tracing",
+ "hyperlight-otel",
  "hyperlight-testing",
  "iced-x86",
  "jiff",
@@ -1830,6 +1829,21 @@ dependencies = [
  "bindgen 0.73.2",
  "cc",
  "glob",
+]
+
+[[package]]
+name = "hyperlight-otel"
+version = "0.20.0"
+dependencies = [
+ "hyperlight-host",
+ "hyperlight-testing",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "serde_json",
+ "tracing",
+ "tracing-core",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]

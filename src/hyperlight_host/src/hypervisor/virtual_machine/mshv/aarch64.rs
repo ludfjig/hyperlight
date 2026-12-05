@@ -178,10 +178,7 @@ impl VirtualMachine for MshvVm {
         Ok(())
     }
 
-    fn run_vcpu(
-        &mut self,
-        #[cfg(feature = "trace_guest")] _tc: &mut crate::sandbox::trace::TraceContext,
-    ) -> std::result::Result<VmExit, RunVcpuError> {
+    fn run_vcpu(&mut self) -> std::result::Result<VmExit, RunVcpuError> {
         const UNMAPPED_GPA_MESSAGE: hv_message_type = hv_message_type_HVMSG_UNMAPPED_GPA;
         const INVALID_GPA_ACCESS_MESSAGE: hv_message_type = hv_message_type_HVMSG_GPA_INTERCEPT;
 

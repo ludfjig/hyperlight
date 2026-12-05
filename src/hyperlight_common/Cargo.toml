@@ -35,7 +35,6 @@ default = ["tracing"]
 streams = []
 tracing = ["dep:tracing"]
 fuzzing = ["dep:arbitrary"]
-trace_guest = []
 mem_profile = []
 std = ["thiserror/std", "log/std", "tracing?/std"]
 

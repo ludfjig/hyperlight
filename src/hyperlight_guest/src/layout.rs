@@ -54,9 +54,10 @@ pub fn h2g_buffer_size_gva() -> *mut u64 {
 pub fn libc_rng_seed_gva() -> *mut u64 {
     scratch_top_gva(hyperlight_common::layout::SCRATCH_TOP_LIBC_RNG_SEED_OFFSET)
 }
-pub fn guest_log_level_gva() -> *mut u64 {
-    use hyperlight_common::layout::{SCRATCH_TOP_GUEST_LOG_LEVEL_OFFSET, SCRATCH_TOP_GVA};
-    (SCRATCH_TOP_GVA as u64 - SCRATCH_TOP_GUEST_LOG_LEVEL_OFFSET + 1) as *mut u64
+/// Scratch slot for a pending guest tracing configuration update.
+pub fn guest_tracing_config_gva() -> *mut u64 {
+    use hyperlight_common::layout::{SCRATCH_TOP_GUEST_TRACING_CONFIG_OFFSET, SCRATCH_TOP_GVA};
+    (SCRATCH_TOP_GVA as u64 - SCRATCH_TOP_GUEST_TRACING_CONFIG_OFFSET + 1) as *mut u64
 }
 pub use arch::{scratch_base_gpa, scratch_base_gva};
 

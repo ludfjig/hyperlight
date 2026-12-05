@@ -15,8 +15,6 @@ use kvm_ioctls::{
     Cap, Kvm, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VcpuExit, VcpuFd, VmFd,
 };
 use tracing::{Span, instrument};
-#[cfg(feature = "trace_guest")]
-use tracing_opentelemetry::OpenTelemetrySpanExt;
 #[cfg(feature = "hw-interrupts")]
 use vmm_sys_util::eventfd::EventFd;
 
@@ -31,12 +29,10 @@ use crate::hypervisor::virtual_machine::XSAVE_BUFFER_SIZE;
 #[cfg(feature = "hw-interrupts")]
 use crate::hypervisor::virtual_machine::x86_64::hw_interrupts::TimerThread;
 use crate::hypervisor::virtual_machine::{
-    CreateVmError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError, VirtualMachine,
-    VmExit, validate_guest_msrs,
+    CounterHzError, CreateVmError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError,
+    VirtualMachine, VmExit, validate_guest_msrs,
 };
 use crate::mem::memory_region::MemoryRegion;
-#[cfg(feature = "trace_guest")]
-use crate::sandbox::trace::TraceContext as SandboxTraceContext;
 
 /// On KVM x86-64 only, we have to set this in order to set the guest
 /// physical address width.
@@ -441,20 +437,20 @@ impl VirtualMachine for KvmVm {
             .map_err(|e| UnmapMemoryError::Hypervisor(e.into()))
     }
 
-    fn run_vcpu(
-        &mut self,
-        #[cfg(feature = "trace_guest")] tc: &mut SandboxTraceContext,
-    ) -> std::result::Result<VmExit, RunVcpuError> {
-        // setup_trace_guest must be called right before vcpu_run.run() call, because
-        // it sets the guest span, no other traces or spans must be setup in between these calls.
-        #[cfg(feature = "trace_guest")]
-        tc.setup_guest_trace(Span::current().context());
-
+    fn run_vcpu(&mut self) -> std::result::Result<VmExit, RunVcpuError> {
         #[cfg(feature = "hw-interrupts")]
         return self.run_vcpu_hw_interrupts();
 
         #[cfg(not(feature = "hw-interrupts"))]
         self.run_vcpu_default()
+    }
+
+    fn counter_hz(&self) -> std::result::Result<std::num::NonZeroU64, CounterHzError> {
+        let khz = self
+            .vcpu_fd
+            .get_tsc_khz()
+            .map_err(|e| CounterHzError::Hypervisor(e.into()))?;
+        std::num::NonZeroU64::new(u64::from(khz) * 1000).ok_or(CounterHzError::Zero)
     }
 
     fn regs(&self) -> std::result::Result<CommonRegisters, RegisterError> {

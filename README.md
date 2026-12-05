@@ -114,7 +114,8 @@ Or skip setup entirely with a codespace:
 | [src/hyperlight_guest_capi](./src/hyperlight_guest_capi)           | C API wrapper around `hyperlight_guest_bin` for use via FFI                          |
 | [src/hyperlight_libc](./src/hyperlight_libc)                       | C standard library for guests, built from picolibc                                   |
 | [src/hyperlight_guest_macro](./src/hyperlight_guest_macro)         | Macros for registering guest and host functions                                      |
-| [src/hyperlight_guest_tracing](./src/hyperlight_guest_tracing)     | Tracing support for guests                                                           |
+| [src/hyperlight_guest_tracing](./src/hyperlight_guest_tracing)     | Records guest events and spans and sends them to the host                            |
+| [src/hyperlight_otel](./src/hyperlight_otel)                       | Exports guest spans and events to OpenTelemetry                                      |
 | [src/hyperlight_common](./src/hyperlight_common)                   | Shared code used by both host and guest                                              |
 | [src/hyperlight_component_macro](./src/hyperlight_component_macro) | Proc macros for WIT-based host/guest bindings                                        |
 | [src/hyperlight_component_util](./src/hyperlight_component_util)   | Shared implementation for WIT binding generation                                     |

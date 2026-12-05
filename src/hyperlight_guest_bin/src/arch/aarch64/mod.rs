@@ -56,16 +56,16 @@ unsafe fn init_vbar() {
 /// Machine-specific initialisation; calls [`crate::generic_init`]
 /// once VBAR and the main stack have been set up
 #[unsafe(no_mangle)]
-pub extern "C" fn entrypoint(seed: u64, ops: u64, max_log_level: u64) -> ! {
+pub extern "C" fn entrypoint(seed: u64, ops: u64, tracing_config: u64) -> ! {
     unsafe {
         init_vbar();
         let stack_top = crate::init::init_stack();
-        pivot_stack(seed, ops, max_log_level, stack_top);
+        pivot_stack(seed, ops, tracing_config, stack_top);
     }
 }
 
 unsafe extern "C" {
-    unsafe fn pivot_stack(seed: u64, ops: u64, max_log_level: u64, stack_top: u64) -> !;
+    unsafe fn pivot_stack(seed: u64, ops: u64, tracing_config: u64, stack_top: u64) -> !;
 }
 
 core::arch::global_asm!("

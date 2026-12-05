@@ -1115,10 +1115,7 @@ impl VirtualMachine for HvfVm {
             .map_err(UnmapMemoryError::Hypervisor)
     }
 
-    fn run_vcpu(
-        &mut self,
-        #[cfg(feature = "trace_guest")] tc: &mut SandboxTraceContext,
-    ) -> std::result::Result<VmExit, RunVcpuError> {
+    fn run_vcpu(&mut self) -> std::result::Result<VmExit, RunVcpuError> {
         macro_rules! retry_until_timeout {
             ($e:expr) => {
                 loop {

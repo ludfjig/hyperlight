@@ -66,6 +66,9 @@ When this job is done, a new [GitHub release](https://github.com/hyperlight-dev/
 - `hyperlight-component-csharp`
 - `hyperlight-host`
 - `hyperlight-guest-tracing`
+- `hyperlight-otel`
+
+> Note: crates.io trusted publishing applies only to a crate that already exists. Publish the first release of a new crate, such as `hyperlight-otel`, by hand with `cargo publish`, then add the trusted publisher on crates.io.
 
 ## Patching a release
 > Note: for this example we'll assume `v0.4.0` is already released, and you want to release a `v0.4.1` patch for it.

@@ -1,265 +1,149 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+//! Records guest events and spans and sends them to the host.
+//!
+//! [`init`] installs a `tracing` subscriber and a `log` logger. Both write
+//! records into one buffer. The buffer is sent to the host at [`flush`] and
+//! [`flush_deferred`], and when it fills or after each event, as
+//! [`GuestTracingDelivery`] selects.
+
 #![no_std]
 
-/// Expose invariant TSC module
-#[cfg(target_arch = "x86_64")]
-pub mod invariant_tsc;
+extern crate alloc;
 
-/// Defines internal guest state
-#[cfg(feature = "trace")]
+mod log_bridge;
 mod state;
-
-/// Defines guest tracing Subscriber
-#[cfg(feature = "trace")]
 mod subscriber;
-
-/// Defines a type to iterate over spans/events fields
-#[cfg(feature = "trace")]
+mod timestamp;
 mod visitor;
 
-/// Type to get the relevant information from the internal state
-/// and expose it to the host
-#[cfg(feature = "trace")]
-pub use state::TraceBatchInfo;
-#[cfg(feature = "trace")]
-pub use trace::{
-    accepts_trace_events, end_trace, flush, init_guest_tracing, is_trace_enabled, new_call, reset,
-    serialized_data, update_guest_tracing,
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+use hyperlight_common::log_level::GuestLogFilter;
+use hyperlight_common::trace::{
+    DEFAULT_BUFFER_SIZE, GuestTracingConfig, GuestTracingDelivery, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE,
 };
+pub use timestamp::now;
 
-/// This module is gated because some of these types are also used on the host, but we want
-/// only the guest to allocate and allow the functionality intended for the guest.
-#[cfg(feature = "trace")]
-mod trace {
-    extern crate alloc;
-    use alloc::sync::{Arc, Weak};
-    use core::sync::atomic::{AtomicU64, Ordering};
+/// Sends one batch to the host. With `deferred`, the guest does not exit and
+/// the host reads the batch at the next VM exit. Returns `false` if the batch
+/// was not sent.
+pub type SendBatch = fn(&[u8], bool) -> bool;
 
-    use hyperlight_common::log_level::GuestLogFilter;
-    use spin::Mutex;
-    use tracing_core::LevelFilter;
+/// Returns `true` when an abort path can flush without blocking.
+pub type AbortGuard = fn() -> bool;
 
-    use crate::state::GuestState;
-    use crate::subscriber::GuestSubscriber;
+static SEND: spin::Once<SendBatch> = spin::Once::new();
+static ABORT_GUARD: spin::Once<AbortGuard> = spin::Once::new();
+static EVENT_LEVEL: AtomicU8 = AtomicU8::new(0);
+static SPAN_LEVEL: AtomicU8 = AtomicU8::new(0);
+static DELIVERY: AtomicU8 = AtomicU8::new(GuestTracingDelivery::FlushWhenFull as u8);
+static BUFFER_SIZE: AtomicU32 = AtomicU32::new(DEFAULT_BUFFER_SIZE);
+/// Records dropped while the recorder state was locked.
+static DROPPED: AtomicU32 = AtomicU32::new(0);
 
-    /// Weak reference to the guest state so we can manually trigger flush to host
-    /// The `GuestState` is ONLY accessed from two places:
-    /// - The tracing subscriber, when spans/events are created in the guest
-    /// - The guest tracing API, when we want manual control to flush the events to the host
-    ///
-    /// The mutex ensures safe access to the state from both places.
-    static GUEST_STATE: spin::Once<Weak<Mutex<GuestState>>> = spin::Once::new();
-    static GUEST_SUBSCRIBER: spin::Once<Weak<GuestSubscriber>> = spin::Once::new();
-    /// Mirrors the subscriber filter as an encoded [`GuestLogFilter`] so hot paths
-    /// do not have to upgrade `GUEST_SUBSCRIBER`.
-    static MAX_LOG_FILTER: AtomicU64 = AtomicU64::new(0);
+/// Installs the guest subscriber and logger.
+pub fn init(config: GuestTracingConfig, send: SendBatch) {
+    SEND.call_once(|| send);
+    subscriber::install();
+    log_bridge::install();
+    set_config(config);
+}
 
-    fn store_max_log_filter(max_log_level: LevelFilter) {
-        MAX_LOG_FILTER.store(
-            u64::from(GuestLogFilter::from(max_log_level)),
-            Ordering::Relaxed,
-        );
+/// Applies a new configuration from the host.
+pub fn set_config(config: GuestTracingConfig) {
+    let event = u64::from(config.event_level) as u8;
+    let span = u64::from(config.span_level) as u8;
+    DELIVERY.store(config.delivery as u8, Ordering::Relaxed);
+    let size = if config.buffer_size == 0 {
+        DEFAULT_BUFFER_SIZE
+    } else {
+        config.buffer_size.clamp(MIN_BUFFER_SIZE, MAX_BUFFER_SIZE)
+    };
+    BUFFER_SIZE.store(size, Ordering::Relaxed);
+    let event_changed = EVENT_LEVEL.swap(event, Ordering::Relaxed) != event;
+    let span_changed = SPAN_LEVEL.swap(span, Ordering::Relaxed) != span;
+    if event_changed {
+        log::set_max_level(config.event_level.into());
     }
-
-    /// Initialize the guest tracing subscriber as global default.
-    pub fn init_guest_tracing(guest_start_tsc: u64, max_log_level: LevelFilter) {
-        // Set as global default if not already set.
-        if tracing_core::dispatcher::has_been_set() {
-            return;
-        }
-        let sub = Arc::new(GuestSubscriber::new(guest_start_tsc, max_log_level));
-        let state = sub.state();
-        // Store state Weak<GuestState> to use later at runtime
-        GUEST_STATE.call_once(|| Arc::downgrade(state));
-        GUEST_SUBSCRIBER.call_once(|| Arc::downgrade(&sub));
-
-        // Set global dispatcher
-        if tracing_core::dispatcher::set_global_default(tracing_core::Dispatch::new(sub)).is_ok() {
-            store_max_log_filter(max_log_level);
-        }
+    if event_changed || span_changed {
+        tracing_core::callsite::rebuild_interest_cache();
     }
-
-    /// Update the maximum log level for an existing guest tracing subscriber.
-    pub fn update_guest_tracing(guest_start_tsc: u64, max_log_level: LevelFilter) {
-        if let Some(w) = GUEST_SUBSCRIBER.get()
-            && let Some(subscriber) = w.upgrade()
-        {
-            let changed = subscriber.set_max_log_level(max_log_level);
-            store_max_log_filter(max_log_level);
-            if changed {
-                tracing_core::callsite::rebuild_interest_cache();
-            }
-        } else if max_log_level != LevelFilter::OFF {
-            init_guest_tracing(guest_start_tsc, max_log_level);
-        }
+    if !tracing_enabled() {
+        state::release_memory();
     }
+}
 
-    pub fn accepts_trace_events() -> bool {
-        MAX_LOG_FILTER.load(Ordering::Relaxed) == u64::from(GuestLogFilter::Trace)
+/// Marks the start of a guest call or initialization.
+pub fn call_start() {
+    if tracing_enabled() {
+        state::call_start(now());
     }
+}
 
-    /// Ends the current trace by ending all active spans in the
-    /// internal state and storing the end timestamps.
-    ///
-    /// This expects an outb call to send the spans to the host.
-    /// After calling this function, the internal state is marked
-    /// for cleaning on the next access.
-    ///
-    /// NOTE: Panics if unable to lock the guest state.
-    pub fn end_trace() {
-        if !is_trace_enabled() {
-            return;
-        }
-        if let Some(w) = GUEST_STATE.get()
-            && let Some(state_mutex) = w.upgrade()
-        {
-            // We want to protect against re-entrancy issues produced by tracing code that locks
-            // the state and then causes an exception that tries to lock the state again.
-            //
-            // For example:
-            // - 1. A span is created, locking the state
-            // - 2. An exception occurs while the span is being created (e.g. not enough memory, etc.)
-            // - 3. The exception handler uses the tracing API to send the trace data to the host
-            // or just create spans/events for logging purposes.
-            // - 4. The tracing API tries to lock the state again, causing a deadlock.
-            // To avoid this, we use try_lock and if we cannot acquire the lock, we panic to signal
-            // the issue.
-            let mut state = state_mutex
-                .try_lock()
-                .expect("guest_tracing: Unable to lock guest tracing state in `end_trace`");
-            state.end_trace();
-        }
+/// Sends buffered records to the host with a VM exit.
+pub fn flush() {
+    if tracing_enabled() {
+        state::flush(false);
     }
+}
 
-    /// Flushes the current trace data to prepare it for reading by the host.
-    /// NOTE: Panics if unable to lock the guest state.
-    pub fn flush() {
-        if !is_trace_enabled() {
-            return;
-        }
-        if let Some(w) = GUEST_STATE.get()
-            && let Some(state_mutex) = w.upgrade()
-        {
-            // We want to protect against re-entrancy issues produced by tracing code that locks
-            // the state and then causes an exception that tries to lock the state again.
-            //
-            // For example:
-            // - 1. A span is created, locking the state
-            // - 2. An exception occurs while the span is being created (e.g. not enough memory, etc.)
-            // - 3. The exception handler uses the tracing API to send the trace data to the host
-            // or just create spans/events for logging purposes.
-            // - 4. The tracing API tries to lock the state again, causing a deadlock.
-            // To avoid this, we use try_lock and if we cannot acquire the lock, we panic to signal
-            // the issue.
-            let mut state = state_mutex
-                .try_lock()
-                .expect("Unable to lock GuestState in `flush`");
-
-            state.flush();
-        }
+/// Publishes buffered records without a VM exit. The host reads them at the
+/// next exit, such as a host function call or the end of the call. If the
+/// queue is full, the guest exits so the host can drain it.
+pub fn flush_deferred() {
+    if tracing_enabled() {
+        state::flush(true);
     }
+}
 
-    /// Resets the internal trace state for a new guest function call.
-    /// This clears any existing spans/events from previous calls ensuring a clean state.
-    /// NOTE: Panics if unable to lock the guest state.
-    pub fn new_call(guest_start_tsc: u64) {
-        if !is_trace_enabled() {
-            return;
-        }
-        if let Some(w) = GUEST_STATE.get()
-            && let Some(state_mutex) = w.upgrade()
-        {
-            // We want to protect against re-entrancy issues produced by tracing code that locks
-            // the state and then causes an exception that tries to lock the state again.
-            //
-            // For example:
-            // - 1. A span is created, locking the state
-            // - 2. An exception occurs while the span is being created (e.g. not enough memory, etc.)
-            // - 3. The exception handler uses the tracing API to send the trace data to the host
-            // or just create spans/events for logging purposes.
-            // - 4. The tracing API tries to lock the state again, causing a deadlock.
-            // To avoid this, we use try_lock and if we cannot acquire the lock, we panic to signal
-            // the issue.
-            let mut state = state_mutex
-                .try_lock()
-                .expect("Unable to lock GuestState in `new_call`");
+/// Sets the check [`flush_on_abort`] makes before it flushes.
+///
+/// A flush can allocate, so the runtime passes a check that its heap lock is
+/// free.
+pub fn set_abort_guard(guard: AbortGuard) {
+    ABORT_GUARD.call_once(|| guard);
+}
 
-            state.new_call(guest_start_tsc);
-        }
+/// Sends buffered records before an abort, unless the abort guard reports
+/// that a flush could block.
+pub fn flush_on_abort() {
+    if ABORT_GUARD.get().is_none_or(|guard| guard()) {
+        flush();
     }
+}
 
-    /// Cleans the internal trace state by removing closed spans and events.
-    /// This ensures that after a VM exit, we keep the spans that
-    /// are still active (in the stack) and remove all other spans and events.
-    /// NOTE: Panics if unable to lock the guest state.
-    pub fn reset() {
-        if !is_trace_enabled() {
-            return;
-        }
-        if let Some(w) = GUEST_STATE.get()
-            && let Some(state_mutex) = w.upgrade()
-        {
-            // We want to protect against re-entrancy issues produced by tracing code that locks
-            // the state and then causes an exception that tries to lock the state again.
-            //
-            // For example:
-            // - 1. A span is created, locking the state
-            // - 2. An exception occurs while the span is being created (e.g. not enough memory, etc.)
-            // - 3. The exception handler uses the tracing API to send the trace data to the host
-            // or just create spans/events for logging purposes.
-            // - 4. The tracing API tries to lock the state again, causing a deadlock.
-            // To avoid this, we use try_lock and if we cannot acquire the lock, we panic to signal
-            // the issue.
-            let mut state = state_mutex
-                .try_lock()
-                .expect("Unable to lock GuestState in `reset`");
+fn tracing_enabled() -> bool {
+    EVENT_LEVEL.load(Ordering::Relaxed) != 0 || SPAN_LEVEL.load(Ordering::Relaxed) != 0
+}
 
-            state.reset();
-        }
-    }
+fn delivery_is(delivery: GuestTracingDelivery) -> bool {
+    DELIVERY.load(Ordering::Relaxed) == delivery as u8
+}
 
-    /// Returns information about the current trace state needed by the host.
-    ///
-    /// Returns `None` if tracing code already holds the state lock. Exception and
-    /// abort paths can then proceed without the pending trace data.
-    pub fn serialized_data() -> Option<(u64, u64)> {
-        if !is_trace_enabled() {
-            return None;
-        }
-        if let Some(w) = GUEST_STATE.get()
-            && let Some(state_mutex) = w.upgrade()
-        {
-            let state = state_mutex.try_lock()?;
-            state.serialized_data()
-        } else {
-            None
-        }
-    }
+fn buffer_size() -> usize {
+    BUFFER_SIZE.load(Ordering::Relaxed) as usize
+}
 
-    /// Returns whether guest tracing is active at the configured level.
-    pub fn is_trace_enabled() -> bool {
-        MAX_LOG_FILTER.load(Ordering::Relaxed) != u64::from(GuestLogFilter::Off)
-    }
+fn count_dropped() {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+}
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
+/// Whether a record at `level` passes a filter stored as a [`GuestLogFilter`] number.
+fn level_enabled(filter: &AtomicU8, level: &tracing_core::Level) -> bool {
+    let rank = match *level {
+        tracing_core::Level::ERROR => 1,
+        tracing_core::Level::WARN => 2,
+        tracing_core::Level::INFO => 3,
+        tracing_core::Level::DEBUG => 4,
+        tracing_core::Level::TRACE => 5,
+    };
+    rank <= filter.load(Ordering::Relaxed)
+}
 
-        #[test]
-        fn serialized_data_skips_locked_state() {
-            init_guest_tracing(0, LevelFilter::TRACE);
-            let state = GUEST_STATE.get().unwrap().upgrade().unwrap();
-            let expected = serialized_data();
-            assert!(expected.is_some());
-
-            {
-                let _guard = state.lock();
-                assert_eq!(serialized_data(), None);
-            }
-
-            assert_eq!(serialized_data(), expected);
-        }
-    }
+fn level_filter(filter: &AtomicU8) -> tracing_core::LevelFilter {
+    GuestLogFilter::try_from(u64::from(filter.load(Ordering::Relaxed)))
+        .map(Into::into)
+        .unwrap_or(tracing_core::LevelFilter::OFF)
 }

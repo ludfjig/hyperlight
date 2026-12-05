@@ -20,9 +20,6 @@ pub enum GuestLogFilter {
     Trace,
 }
 
-/// Marks a pending runtime guest log-level update in scratch memory.
-pub const GUEST_LOG_FILTER_UPDATE_PENDING: u64 = 1 << 63;
-
 impl From<GuestLogFilter> for tracing_core::LevelFilter {
     fn from(filter: GuestLogFilter) -> Self {
         match filter {
@@ -49,8 +46,6 @@ impl From<GuestLogFilter> for log::LevelFilter {
     }
 }
 
-/// Used by the host to convert a [`tracing_core::LevelFilter`] to the intermediary [`GuestLogFilter`]
-/// filter that is later converted to `u64` and passed to the guest via the C API.
 impl From<tracing_core::LevelFilter> for GuestLogFilter {
     fn from(value: tracing_core::LevelFilter) -> Self {
         match value {
@@ -64,9 +59,6 @@ impl From<tracing_core::LevelFilter> for GuestLogFilter {
     }
 }
 
-/// Used by the guest to convert a `u64` value passed from the host via the C API to the
-/// intermediary [`GuestLogFilter`] filter that is later converted to both
-/// `tracing_core::LevelFilter` and `log::LevelFilter`.
 impl TryFrom<u64> for GuestLogFilter {
     type Error = ();
 
@@ -83,8 +75,6 @@ impl TryFrom<u64> for GuestLogFilter {
     }
 }
 
-/// Used by the host to convert the [`GuestLogFilter`] to a `u64` that is passed to the guest via
-/// the C API.
 impl From<GuestLogFilter> for u64 {
     fn from(value: GuestLogFilter) -> Self {
         match value {

@@ -12,6 +12,7 @@ libfuzzer-sys = "0.4"
 hyperlight-testing = { workspace = true }
 hyperlight-host = { workspace = true, default-features = true, features = ["fuzzing"]}
 hyperlight-common = { workspace = true, features = ["fuzzing", "streams"] }
+tracing = "0.1.44"
 
 [[bin]]
 name = "fuzz_guest_trace_decode"
@@ -68,7 +69,3 @@ path = "fuzz_targets/control_decode.rs"
 test = false
 doc = false
 bench = false
-
-[features]
-default = []
-trace = ["hyperlight-host/trace_guest", "hyperlight-common/trace_guest"]

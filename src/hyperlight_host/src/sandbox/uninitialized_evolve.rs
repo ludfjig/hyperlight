@@ -3,9 +3,9 @@
 use rand::RngExt;
 use tracing::{Span, instrument};
 
-#[allow(deprecated)]
-use super::SandboxConfiguration;
 use super::snapshot::NextAction;
+#[allow(deprecated)]
+use super::{SandboxConfiguration, trace};
 use crate::hypervisor::hyperlight_vm::{HyperlightVm, HyperlightVmError};
 use crate::hypervisor::virtual_machine::get_available_hypervisor;
 use crate::mem::exe::LoadInfo;
@@ -23,7 +23,6 @@ use crate::{Result, Sandbox, UninitializedSandbox};
 #[allow(deprecated)]
 #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
 pub(super) fn initialize_sandbox(u_sbox: UninitializedSandbox) -> Result<Sandbox> {
-    let max_guest_log_level = u_sbox.config.get_max_guest_log_level();
     let (mut hshm, gshm) = u_sbox.mgr.build()?;
 
     // Get the host page size. Narrowed to u32 because the guest ABI
@@ -74,20 +73,35 @@ pub(super) fn initialize_sandbox(u_sbox: UninitializedSandbox) -> Result<Sandbox
     }
 
     let initialise_guest = matches!(vm.get_next_action(), NextAction::Initialise(_));
-    vm.initialise(seed, &mut hshm, &u_sbox.host_funcs, max_guest_log_level)
-        .map_err(HyperlightVmError::Initialize)?;
+    let buffer_size = u_sbox
+        .config
+        .get_guest_tracing_buffer_size(hshm.layout.get_g2h_buffer_size());
+    let (tracing_config, _span) = trace::start(
+        &mut hshm,
+        &vm,
+        u_sbox.config.get_guest_tracing_level(),
+        None,
+        u_sbox.config.get_guest_tracing_delivery(),
+        buffer_size,
+    );
+    let result = vm.initialise(seed, &mut hshm, &u_sbox.host_funcs, tracing_config);
+    if result.is_err() {
+        hshm.drain_tracing_after_failure();
+    }
+    trace::end(&mut hshm);
+    result.map_err(HyperlightVmError::Initialize)?;
 
     if initialise_guest {
         hshm.require_initialization_complete()?;
     }
 
-    let mut sbox = Sandbox::from_uninit(u_sbox.host_funcs, hshm, vm, u_sbox.config);
-
-    if let Some(log_level) = max_guest_log_level {
-        sbox.log_level(log_level)?;
-    }
-
-    Ok(sbox)
+    Ok(Sandbox::from_uninit(
+        u_sbox.host_funcs,
+        hshm,
+        vm,
+        u_sbox.config,
+        initialise_guest.then_some(tracing_config),
+    ))
 }
 
 #[allow(deprecated)]

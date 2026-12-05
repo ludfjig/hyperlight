@@ -17,11 +17,9 @@ serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 hyperlight-common = { workspace = true, default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["attributes"] }
 itertools = { version = "0.15.0", default-features = false }
+hyperlight-guest-tracing = { workspace = true, default-features = false }
 
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-hyperlight-guest-tracing = { workspace = true, default-features = false, optional = true }
 
 [features]
 default = []
 streams = ["hyperlight-common/streams"]
-trace_guest = ["dep:hyperlight-guest-tracing", "hyperlight-guest-tracing?/trace"]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 use opentelemetry_sdk::trace::SdkTracerProvider;
+use tracing::level_filters::LevelFilter;
 use tracing::{Level, span};
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::layer::SubscriberExt;
@@ -13,8 +14,8 @@ use std::thread::{JoinHandle, spawn};
 
 use hyperlight_host::{Result as HyperlightResult, SandboxBuilder};
 use hyperlight_testing::simple_guest_as_pathbuf;
+use opentelemetry::KeyValue;
 use opentelemetry::trace::TracerProvider;
-use opentelemetry::{KeyValue, global};
 use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig};
 //use opentelemetry_sdk::runtime::Tokio;
 use opentelemetry_sdk::Resource;
@@ -61,15 +62,16 @@ fn init_tracing_subscriber(
         .with_batch_exporter(exporter)
         .build();
 
-    global::set_tracer_provider(provider.clone());
     let tracer = provider.tracer("trace-demo");
 
-    let otel_layer = OpenTelemetryLayer::new(tracer);
+    // `wrap` exports guest spans and events. Other spans reach the inner layer.
+    let otel_layer = hyperlight_otel::wrap(OpenTelemetryLayer::new(tracer.clone()), tracer);
 
     // Try using the environment otherwise set default filters
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::from_default_env()
             .add_directive("hyperlight_host=info".parse().unwrap())
+            .add_directive("hyperlight_guest=info".parse().unwrap())
             .add_directive("tracing=info".parse().unwrap())
     });
 
@@ -111,6 +113,7 @@ fn run_example(wait_input: bool) -> HyperlightResult<()> {
                 // Create a new sandbox.
                 let mut multiuse_sandbox = SandboxBuilder::from_file(path.clone())
                     .host_print(fn_writer)
+                    .guest_tracing_level(LevelFilter::INFO)
                     .build()?;
 
                 // Call a guest function 5 times to generate some log entries.

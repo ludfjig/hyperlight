@@ -47,6 +47,16 @@ pub fn with_ctx<R>(f: impl FnOnce(&mut GuestContext) -> R) -> R {
     f(ctx.as_mut().expect("transport context missing"))
 }
 
+/// Run a closure with the global virtqueue context, if it is installed and
+/// not already borrowed.
+pub fn try_with_ctx<R>(f: impl FnOnce(&mut GuestContext) -> R) -> Option<R> {
+    if !is_initialized() {
+        return None;
+    }
+    let mut ctx = GLOBAL_CONTEXT.0.try_borrow_mut().ok()?;
+    ctx.as_mut().map(f)
+}
+
 /// Install the global transport context.
 ///
 /// # Panics

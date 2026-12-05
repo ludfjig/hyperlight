@@ -7,19 +7,14 @@ use std::time::Duration;
 
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::func::Bytes;
-use hyperlight_common::log_level::GuestLogFilter;
-#[allow(deprecated)]
-use hyperlight_host::sandbox::SandboxConfiguration;
 #[allow(deprecated)]
 use hyperlight_host::{HyperlightError, Sandbox, SandboxBuilder, UninitializedSandbox};
-use hyperlight_testing::simplelogger::{LOGGER, SimpleLogger};
 use serial_test::serial;
-use tracing_core::LevelFilter;
 
 pub mod common; // pub to disable dead_code warning
 use crate::common::{
     build_rust_sandbox, new_rust_sandbox, with_all_sandboxes, with_c_sandbox, with_c_sandbox_from,
-    with_rust_sandbox, with_rust_sandbox_from, with_rust_uninit_sandbox_cfg,
+    with_rust_sandbox, with_rust_sandbox_from,
 };
 
 /// The deprecated sandbox paths stay reachable from outside the crate.
@@ -671,120 +666,6 @@ fn recursive_stack_allocate_overflow() {
     });
 }
 
-// Check that log messages are emitted correctly from the guest
-// This test is ignored as it sets a logger and therefore maybe impacted by other tests running concurrently
-// or it may impact other tests.
-// It will run from the command just test-rust as it is included in that target
-// It can also be run explicitly with `cargo test --test integration_test log_message -- --ignored`
-#[test]
-#[ignore]
-fn log_message() {
-    // Each of the six sandboxes emits eight fixed records at trace level.
-    // Dispatch and call spans emit four fixed records at info level.
-    let num_fixed_trace_log = 8 * 6;
-    let num_fixed_info_log = 4 * 6;
-
-    let tests = vec![
-        (LevelFilter::TRACE, 5 + num_fixed_trace_log),
-        (LevelFilter::DEBUG, 4 + num_fixed_info_log),
-        (LevelFilter::INFO, 3 + num_fixed_info_log),
-        (LevelFilter::WARN, 2),
-        (LevelFilter::ERROR, 1),
-        (LevelFilter::OFF, 0),
-    ];
-
-    // init
-    SimpleLogger::initialize_test_logger();
-
-    for test in tests {
-        let (level, expected) = test;
-
-        // Test setting max log level via method on uninit sandbox
-        log_test_messages(Some(level));
-        assert_eq!(expected, LOGGER.num_log_calls());
-
-        // Set the log level via env var
-        // TODO: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::set_var("RUST_LOG", format!("hyperlight_guest={}", level)) };
-        log_test_messages(None);
-        assert_eq!(expected, LOGGER.num_log_calls());
-
-        // TODO: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::set_var("RUST_LOG", format!("hyperlight_host={}", level)) };
-        log_test_messages(None);
-        assert_eq!(expected, LOGGER.num_log_calls());
-
-        // TODO: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::set_var("RUST_LOG", format!("{}", level)) };
-        log_test_messages(None);
-        assert_eq!(expected, LOGGER.num_log_calls());
-
-        // TODO: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::remove_var("RUST_LOG") };
-    }
-
-    // Test that if no log level is set, the default is error
-    log_test_messages(None);
-    assert_eq!(1, LOGGER.num_log_calls());
-}
-
-fn log_test_messages(levelfilter: Option<tracing_core::LevelFilter>) {
-    LOGGER.clear_log_calls();
-    assert_eq!(0, LOGGER.num_log_calls());
-    let filters = [
-        LevelFilter::OFF,
-        LevelFilter::TRACE,
-        LevelFilter::DEBUG,
-        LevelFilter::INFO,
-        LevelFilter::WARN,
-        LevelFilter::ERROR,
-    ];
-    for level in filters.iter() {
-        // Only use Rust guest because the C guest has a different signature for LogMessage
-        // (Long vs Int for the level parameter)
-        let configure = |mut builder: SandboxBuilder| {
-            if let Some(levelfilter) = levelfilter {
-                builder = builder.guest_log_level(levelfilter);
-            }
-            builder
-        };
-
-        with_rust_sandbox_from(configure, |mut sbox1| {
-            let level: u64 = GuestLogFilter::from(*level).into();
-            let message = format!("Hello from log_message level {}", level as i32);
-            sbox1
-                .call::<()>("LogMessage", (message.to_string(), level as i32))
-                .unwrap();
-        });
-    }
-}
-
-#[test]
-#[ignore]
-#[allow(deprecated)]
-fn virtq_repeated_log_delivery_small_ring() {
-    SimpleLogger::initialize_test_logger();
-    LOGGER.clear_log_calls();
-
-    let mut cfg = SandboxConfiguration::default();
-    cfg.set_g2h_queue_size(4);
-    cfg.set_g2h_pool_pages(2);
-
-    with_rust_uninit_sandbox_cfg(cfg, |mut sandbox| {
-        sandbox.set_max_guest_log_level(LevelFilter::INFO);
-        let mut sandbox = sandbox.evolve().unwrap();
-
-        sandbox.call::<()>("LogMessageN", 20_i32).unwrap();
-
-        let count = (0..LOGGER.num_log_calls())
-            .filter_map(|index| LOGGER.get_log_call(index))
-            .filter(|call| call.target == "hyperlight_guest" && call.args.contains("log entry"))
-            .count();
-        assert_eq!(count, 20);
-        LOGGER.clear_log_calls();
-    });
-}
-
 /// Tests whether host is able to return Bool as return type
 /// or not
 #[test]
@@ -966,7 +847,7 @@ fn retained_host_reply_bytes_survive_restore() {
 #[test]
 fn retained_byte_chunks_survive_transport_generations() {
     let mut sandbox = SandboxBuilder::from_file(hyperlight_testing::simple_guest_as_pathbuf())
-        .guest_log_level(tracing_core::LevelFilter::OFF)
+        .guest_tracing_level(tracing_core::LevelFilter::OFF)
         .host_function("HostEchoByteChunks", |value: Vec<Bytes>| value)
         .build()
         .unwrap();

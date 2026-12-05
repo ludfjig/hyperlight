@@ -4,7 +4,6 @@
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails;
-use hyperlight_common::log_level::GuestLogFilter;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
 use hyperlight_common::transport::{Buf, EncodedMessage, MailboxValue, MsgKind, PendingMessage};
 use hyperlight_common::virtq::ReplyChain;
@@ -265,14 +264,14 @@ impl<'a> GuestPhysicalMemoryView<'a> {
         Ok(start..end)
     }
 }
-#[cfg(any(feature = "mem_profile", feature = "trace_guest", test))]
+#[cfg(test)]
 pub(crate) struct GuestVirtualMemoryReader<'a> {
     memory: &'a GuestPhysicalMemoryView<'a>,
     root_pt: u64,
     cached_page: Option<(u64, u64)>,
 }
 
-#[cfg(any(feature = "mem_profile", feature = "trace_guest", test))]
+#[cfg(test)]
 impl<'a> GuestVirtualMemoryReader<'a> {
     fn new(memory: &'a GuestPhysicalMemoryView<'a>, root_pt: u64) -> Self {
         Self {
@@ -355,7 +354,7 @@ impl<'a> GuestVirtualMemoryReader<'a> {
 /// next entry.
 const GUEST_REQUEST_OFFSETS: [u64; 2] = [
     hyperlight_common::layout::SCRATCH_TOP_LIBC_RNG_SEED_OFFSET,
-    hyperlight_common::layout::SCRATCH_TOP_GUEST_LOG_LEVEL_OFFSET,
+    hyperlight_common::layout::SCRATCH_TOP_GUEST_TRACING_CONFIG_OFFSET,
 ];
 
 /// A struct that is responsible for laying out and managing the memory
@@ -392,6 +391,8 @@ pub(crate) struct SandboxMemoryManager<S: SharedMemory> {
     pub(crate) encode_buffer: Vec<u8>,
     /// Correlation ID sequence survives consumer replacement and manager cloning.
     next_guest_cid: u32,
+    /// Guest tracing state of the running call.
+    pub(crate) guest_trace: Option<crate::sandbox::trace::CallTrace>,
 }
 
 impl<S: Clone + SharedMemory> Clone for SandboxMemoryManager<S> {
@@ -409,6 +410,7 @@ impl<S: Clone + SharedMemory> Clone for SandboxMemoryManager<S> {
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
             next_guest_cid: self.next_guest_cid,
+            guest_trace: None,
         }
     }
 }
@@ -556,6 +558,7 @@ where
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
             next_guest_cid: 1,
+            guest_trace: None,
         }
     }
 
@@ -616,6 +619,7 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
             mux: self.mux,
             encode_buffer: self.encode_buffer,
             next_guest_cid: self.next_guest_cid,
+            guest_trace: None,
         };
         let guest_mgr = SandboxMemoryManager {
             shared_mem: gshm,
@@ -630,6 +634,7 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
             next_guest_cid: self.next_guest_cid,
+            guest_trace: None,
         };
         host_mgr.update_scratch_bookkeeping()?;
 
@@ -668,7 +673,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
         )
     }
 
-    #[cfg(any(feature = "mem_profile", feature = "trace_guest", test))]
+    #[cfg(test)]
     pub(crate) fn with_guest_virtual_memory_reader<T>(
         &self,
         root_pt: u64,
@@ -888,6 +893,34 @@ impl SandboxMemoryManager<HostSharedMemory> {
         Ok(true)
     }
 
+    /// Emits guest tracing output the guest published before a call failed.
+    ///
+    /// Stops at the first entry that is not output and never runs host
+    /// functions. Use only when the sandbox is poisoned, because entries it
+    /// reads are not all completed.
+    pub(crate) fn drain_tracing_after_failure(&mut self) {
+        let Some(output) = self.guest_trace.as_mut() else {
+            return;
+        };
+        let Some(consumer) = self.g2h_consumer.as_mut() else {
+            return;
+        };
+        let max_recv_len = self.layout.get_g2h_queue_dims().pool_len();
+        for _ in 0..self.layout.get_g2h_queue_size() {
+            let Ok(Some((recv, reply))) = consumer.poll(max_recv_len) else {
+                return;
+            };
+            let Ok(message) = virtq::RecvMessage::new(recv) else {
+                return;
+            };
+            if message.kind() != MsgKind::Tracing
+                || virtq::consume_tracing(consumer, message, reply, Some(&mut *output)).is_err()
+            {
+                return;
+            }
+        }
+    }
+
     /// Read a guest function result and the messages that follow it from the G2H virtqueue.
     #[instrument(err(Debug), skip_all, parent = Span::current(), level= "Trace")]
     pub(crate) fn read_h2g_result_from_g2h(&mut self, cid: u32) -> Result<FunctionCallResult> {
@@ -909,8 +942,14 @@ impl SandboxMemoryManager<HostSharedMemory> {
             })?;
 
             if message.kind() != MsgKind::Response {
-                virtq::recv_one_way(consumer, &mut self.mux, message, reply)
-                    .map_err(|err| HyperlightError::TransportError(format!("{err:#}")))?;
+                virtq::recv_one_way(
+                    consumer,
+                    &mut self.mux,
+                    self.guest_trace.as_mut(),
+                    message,
+                    reply,
+                )
+                .map_err(|err| HyperlightError::TransportError(format!("{err:#}")))?;
 
                 continue;
             }
@@ -977,8 +1016,14 @@ impl SandboxMemoryManager<HostSharedMemory> {
                 HyperlightError::TransportError(format!("Failed to read G2H message header: {err}"))
             })?;
 
-            virtq::recv_one_way(consumer, &mut self.mux, message, reply)
-                .map_err(|err| HyperlightError::TransportError(format!("{err:#}")))?;
+            virtq::recv_one_way(
+                consumer,
+                &mut self.mux,
+                self.guest_trace.as_mut(),
+                message,
+                reply,
+            )
+            .map_err(|err| HyperlightError::TransportError(format!("{err:#}")))?;
         }
     }
 
@@ -1197,14 +1242,13 @@ impl SandboxMemoryManager<HostSharedMemory> {
         )
     }
 
-    pub(crate) fn request_guest_log_level_update(
+    pub(crate) fn request_guest_tracing_config(
         &mut self,
-        log_level: tracing_core::LevelFilter,
+        config: hyperlight_common::trace::GuestTracingConfig,
     ) -> Result<()> {
         self.update_scratch_bookkeeping_item(
-            hyperlight_common::layout::SCRATCH_TOP_GUEST_LOG_LEVEL_OFFSET,
-            (hyperlight_common::log_level::GUEST_LOG_FILTER_UPDATE_PENDING)
-                | u64::from(GuestLogFilter::from(log_level)),
+            hyperlight_common::layout::SCRATCH_TOP_GUEST_TRACING_CONFIG_OFFSET,
+            hyperlight_common::trace::GuestTracingConfig::UPDATE_PENDING | u64::from(config),
         )
     }
 
@@ -1364,7 +1408,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
     /// * `gva` - The Guest Virtual Address to read from
     /// * `len` - The number of bytes to read
     /// * `root_pt` - The root page table physical address (CR3)
-    #[cfg(feature = "trace_guest")]
+    #[cfg(test)]
     pub(crate) fn read_guest_memory_by_gva(
         &self,
         gva: u64,

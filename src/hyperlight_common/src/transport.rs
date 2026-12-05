@@ -29,8 +29,8 @@ pub enum MsgKind {
     Response = 0x02,
     /// A batch of stream records.
     Stream = 0x03,
-    /// A guest log message (GuestLogData payload follows).
-    Log = 0x06,
+    /// A batch of guest tracing records (`trace` payload follows).
+    Tracing = 0x06,
 }
 
 impl TryFrom<u8> for MsgKind {
@@ -41,7 +41,7 @@ impl TryFrom<u8> for MsgKind {
             0x01 => Ok(Self::Request),
             0x02 => Ok(Self::Response),
             0x03 => Ok(Self::Stream),
-            0x06 => Ok(Self::Log),
+            0x06 => Ok(Self::Tracing),
             other => Err(other),
         }
     }

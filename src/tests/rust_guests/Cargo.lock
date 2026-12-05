@@ -297,7 +297,6 @@ dependencies = [
  "hyperlight-guest-macro",
  "hyperlight-guest-tracing",
  "linkme",
- "log",
  "spin",
  "talc",
  "tracing",
@@ -318,8 +317,8 @@ name = "hyperlight-guest-tracing"
 version = "0.20.0"
 dependencies = [
  "hyperlight-common",
+ "log",
  "spin",
- "tracing",
  "tracing-core",
 ]
 

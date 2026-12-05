@@ -15,8 +15,6 @@ use alloc::vec::Vec;
 use super::function_call::{FunctionCall, FunctionCallType};
 use super::function_types::{FunctionCallResult, ParameterValue, ReturnType, ReturnValue};
 use super::guest_error::{ErrorCode, GuestError};
-use super::guest_log_data::GuestLogData;
-use super::guest_log_level::LogLevel;
 use super::wire::WireValue;
 use crate::stream::{Side, StreamId, Transfer};
 use crate::transport::{ExternalValues, MsgHeader, MsgKind};
@@ -210,92 +208,83 @@ fn error_codes() {
 }
 
 #[test]
-fn guest_log() {
-    let log = GuestLogData::new(
-        "m".to_string(),
-        "s".to_string(),
-        LogLevel::Warning,
-        "c".to_string(),
-        "f".to_string(),
-        300,
-    );
-    let encoded: Vec<u8> = log.try_into().unwrap();
+fn guest_tracing_records() {
+    use crate::trace::{Field, GuestRecord, Level, append_record};
 
-    #[rustfmt::skip]
-    let expected = [
-        1, b'm', // message
-        1, b's', // source
-        3,       // LogLevel::Warning
-        1, b'c', // caller
-        1, b'f', // source_file
-        0xac, 2, // line, varint 300
-    ];
-    assert_wire_bytes("GuestLogData", &encoded, &expected);
-}
-
-#[test]
-fn log_level_tags() {
-    let levels = [
-        LogLevel::Trace,
-        LogLevel::Debug,
-        LogLevel::Information,
-        LogLevel::Warning,
-        LogLevel::Error,
-        LogLevel::Critical,
-        LogLevel::None,
-    ];
-    for (tag, level) in levels.into_iter().enumerate() {
-        let what = alloc::format!("LogLevel::{level:?}");
-        assert_wire_bytes(&what, &encode(&level), &[tag as u8]);
-        assert_eq!(
-            postcard::from_bytes::<LogLevel>(&[tag as u8]).unwrap(),
-            level
-        );
-    }
-    assert!(postcard::from_bytes::<LogLevel>(&[levels.len() as u8]).is_err());
-}
-
-#[cfg(feature = "trace_guest")]
-#[test]
-fn trace_events() {
-    use super::guest_trace_data::{EventKeyValue, GuestEvent};
-
-    let field = || EventKeyValue {
-        key: "k".to_string(),
-        value: "v".to_string(),
+    let field = || Field {
+        name: "k".into(),
+        value: "v".into(),
     };
     #[rustfmt::skip]
-    let cases: [(GuestEvent, &[u8]); 5] = [
+    let cases: [(GuestRecord, &[u8]); 6] = [
+        (GuestRecord::CallStart { counter: 1 }, &[0, 1]),
         (
-            GuestEvent::OpenSpan {
-                id: 2,
-                parent_id: Some(1),
-                name: "n".to_string(),
-                target: "t".to_string(),
-                tsc: 300,
-                fields: vec![field()],
-            },
-            &[0, 2, 1, 1, 1, b'n', 1, b't', 0xac, 2, 1, 1, b'k', 1, b'v'],
-        ),
-        (GuestEvent::CloseSpan { id: 2, tsc: 3 }, &[1, 2, 3]),
-        (
-            GuestEvent::LogEvent {
-                parent_id: 2,
-                name: "n".to_string(),
-                tsc: 3,
+            GuestRecord::Event {
+                level: Level::Warn,
+                counter: 3,
+                span_id: Some(2),
+                target: "t".into(),
+                file: Some("f".into()),
+                line: Some(300),
+                message: "m".into(),
                 fields: vec![],
             },
-            &[2, 2, 1, b'n', 3, 0],
+            &[1, 1, 3, 1, 2, 1, b't', 1, 1, b'f', 1, 0xac, 2, 1, b'm', 0],
         ),
         (
-            GuestEvent::EditSpan { id: 2, fields: vec![field()] },
+            GuestRecord::SpanOpen {
+                id: 2,
+                parent_id: Some(1),
+                level: Level::Info,
+                counter: 300,
+                name: "n".into(),
+                target: "t".into(),
+                fields: vec![field()],
+            },
+            &[2, 2, 1, 1, 2, 0xac, 2, 1, b'n', 1, b't', 1, 1, b'k', 1, b'v'],
+        ),
+        (
+            GuestRecord::SpanFields { id: 2, fields: vec![field()] },
             &[3, 2, 1, 1, b'k', 1, b'v'],
         ),
-        (GuestEvent::GuestStart { tsc: 1 }, &[4, 1]),
+        (GuestRecord::SpanClose { id: 2, counter: 3 }, &[4, 2, 3]),
+        (GuestRecord::Dropped { count: 7 }, &[5, 7]),
     ];
 
-    for (event, expected) in cases {
-        let what = alloc::format!("{event:?}");
-        assert_wire_bytes(&what, &encode(&event), expected);
+    for (record, expected) in cases {
+        let what = alloc::format!("{record:?}");
+        let mut encoded = Vec::new();
+        append_record(&record, &mut encoded).unwrap();
+        assert_wire_bytes(&what, &encoded, expected);
     }
+}
+
+#[test]
+fn guest_tracing_config() {
+    use crate::log_level::GuestLogFilter;
+    use crate::trace::{GuestTracingConfig, GuestTracingDelivery};
+
+    // event level in bits 0-3, span level in 4-7, delivery in 8-9, buffer size in 16-39.
+    for (delivery, expected) in [
+        (GuestTracingDelivery::FlushWhenFull, 0x1234_0053_u64),
+        (GuestTracingDelivery::FlushEachEvent, 0x1234_0153),
+        (GuestTracingDelivery::DropWhenFull, 0x1234_0253),
+    ] {
+        let config = GuestTracingConfig {
+            event_level: GuestLogFilter::Info,
+            span_level: GuestLogFilter::Trace,
+            delivery,
+            buffer_size: 0x1234,
+        };
+        assert_wire_bytes(
+            &alloc::format!("GuestTracingConfig {delivery:?}"),
+            &u64::from(config).to_le_bytes(),
+            &expected.to_le_bytes(),
+        );
+    }
+    assert_wire_bytes(
+        "GuestTracingConfig::UPDATE_PENDING",
+        &GuestTracingConfig::UPDATE_PENDING.to_le_bytes(),
+        &(1_u64 << 63).to_le_bytes(),
+    );
 }

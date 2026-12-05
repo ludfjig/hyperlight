@@ -16,6 +16,7 @@ use mshv_bindings::{
     FloatingPointUnit, HV_X64_REGISTER_CLASS_IP, SpecialRegisters, StandardRegisters, XSave, Xcrs,
     hv_message_type, hv_message_type_HVMSG_GPA_INTERCEPT, hv_message_type_HVMSG_UNMAPPED_GPA,
     hv_message_type_HVMSG_X64_HALT, hv_message_type_HVMSG_X64_IO_PORT_INTERCEPT,
+    hv_partition_property_code_HV_PARTITION_PROPERTY_PROCESSOR_CLOCK_FREQUENCY,
     hv_partition_property_code_HV_PARTITION_PROPERTY_SYNTHETIC_PROC_FEATURES,
     hv_partition_synthetic_processor_features, hv_register_assoc,
     hv_register_name_HV_X64_REGISTER_MSR_MTRR_PHYS_BASE0,
@@ -32,8 +33,6 @@ use mshv_bindings::{
 use mshv_ioctls::InterruptRequest;
 use mshv_ioctls::{Mshv, VcpuFd, VmFd};
 use tracing::{Span, instrument};
-#[cfg(feature = "trace_guest")]
-use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 #[cfg(gdb)]
 use crate::hypervisor::gdb::{DebugError, DebuggableVm};
@@ -47,12 +46,10 @@ use crate::hypervisor::virtual_machine::XSAVE_BUFFER_SIZE;
 #[cfg(feature = "hw-interrupts")]
 use crate::hypervisor::virtual_machine::x86_64::hw_interrupts::TimerThread;
 use crate::hypervisor::virtual_machine::{
-    CreateVmError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError, VirtualMachine,
-    VmExit,
+    CounterHzError, CreateVmError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError,
+    VirtualMachine, VmExit,
 };
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
-#[cfg(feature = "trace_guest")]
-use crate::sandbox::trace::TraceContext as SandboxTraceContext;
 
 /// Determine whether the HyperV for Linux hypervisor API is present
 /// and functional.
@@ -252,10 +249,7 @@ impl VirtualMachine for MshvVm {
     }
 
     #[cfg_attr(not(feature = "hw-interrupts"), allow(clippy::never_loop))]
-    fn run_vcpu(
-        &mut self,
-        #[cfg(feature = "trace_guest")] tc: &mut SandboxTraceContext,
-    ) -> std::result::Result<VmExit, RunVcpuError> {
+    fn run_vcpu(&mut self) -> std::result::Result<VmExit, RunVcpuError> {
         const HALT_MESSAGE: hv_message_type = hv_message_type_HVMSG_X64_HALT;
         const IO_PORT_INTERCEPT_MESSAGE: hv_message_type =
             hv_message_type_HVMSG_X64_IO_PORT_INTERCEPT;
@@ -263,11 +257,6 @@ impl VirtualMachine for MshvVm {
         const INVALID_GPA_ACCESS_MESSAGE: hv_message_type = hv_message_type_HVMSG_GPA_INTERCEPT;
         #[cfg(gdb)]
         const EXCEPTION_INTERCEPT: hv_message_type = hv_message_type_HVMSG_X64_EXCEPTION_INTERCEPT;
-
-        // setup_trace_guest must be called right before vcpu_run.run() call, because
-        // it sets the guest span, no other traces or spans must be setup in between these calls.
-        #[cfg(feature = "trace_guest")]
-        tc.setup_guest_trace(Span::current().context());
 
         loop {
             let exit_reason = self.vcpu_fd.run();
@@ -443,6 +432,16 @@ impl VirtualMachine for MshvVm {
                 },
             }
         }
+    }
+
+    fn counter_hz(&self) -> std::result::Result<std::num::NonZeroU64, CounterHzError> {
+        let hz = self
+            .vm_fd
+            .get_partition_property(
+                hv_partition_property_code_HV_PARTITION_PROPERTY_PROCESSOR_CLOCK_FREQUENCY,
+            )
+            .map_err(|e| CounterHzError::Hypervisor(e.into()))?;
+        std::num::NonZeroU64::new(hz).ok_or(CounterHzError::Zero)
     }
 
     fn regs(&self) -> std::result::Result<CommonRegisters, RegisterError> {

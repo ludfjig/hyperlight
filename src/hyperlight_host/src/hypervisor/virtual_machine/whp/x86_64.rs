@@ -5,10 +5,6 @@ use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hyperlight_common::outb::VmAction;
-#[cfg(feature = "trace_guest")]
-use tracing::Span;
-#[cfg(feature = "trace_guest")]
-use tracing_opentelemetry::OpenTelemetrySpanExt;
 use windows::Win32::Foundation::{FreeLibrary, HANDLE};
 use windows::Win32::System::Hypervisor::*;
 use windows::Win32::System::LibraryLoader::*;
@@ -35,13 +31,11 @@ use crate::hypervisor::surrogate_process_manager::{
 #[cfg(feature = "hw-interrupts")]
 use crate::hypervisor::virtual_machine::x86_64::hw_interrupts::{self, TimerThread};
 use crate::hypervisor::virtual_machine::{
-    CreateVmError, HypervisorError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError,
-    VirtualMachine, VmExit, XSAVE_MIN_SIZE,
+    CounterHzError, CreateVmError, HypervisorError, MapMemoryError, RegisterError, RunVcpuError,
+    UnmapMemoryError, VirtualMachine, VmExit, XSAVE_MIN_SIZE,
 };
 use crate::hypervisor::wrappers::HandleWrapper;
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
-#[cfg(feature = "trace_guest")]
-use crate::sandbox::trace::TraceContext as SandboxTraceContext;
 
 #[allow(dead_code)] // Will be used for runtime hypervisor detection
 pub(crate) fn is_hypervisor_present() -> bool {
@@ -527,16 +521,8 @@ impl VirtualMachine for WhpVm {
     }
 
     #[expect(non_upper_case_globals, reason = "Windows API constant are lower case")]
-    fn run_vcpu(
-        &mut self,
-        #[cfg(feature = "trace_guest")] tc: &mut SandboxTraceContext,
-    ) -> std::result::Result<VmExit, RunVcpuError> {
+    fn run_vcpu(&mut self) -> std::result::Result<VmExit, RunVcpuError> {
         let mut exit_context: WHV_RUN_VP_EXIT_CONTEXT = Default::default();
-
-        // setup_trace_guest must be called right before WHvRunVirtualProcessor() call, because
-        // it sets the guest span, no other traces or spans must be setup in between these calls.
-        #[cfg(feature = "trace_guest")]
-        tc.setup_guest_trace(Span::current().context());
 
         #[cfg_attr(
             not(feature = "hw-interrupts"),
@@ -698,6 +684,22 @@ impl VirtualMachine for WhpVm {
                 }
             }
         }
+    }
+
+    fn counter_hz(&self) -> std::result::Result<std::num::NonZeroU64, CounterHzError> {
+        let mut hz = 0u64;
+        // SAFETY: `hz` is a `u64` output buffer of the size passed.
+        unsafe {
+            WHvGetPartitionProperty(
+                self.partition,
+                WHvPartitionPropertyCodeProcessorClockFrequency,
+                &mut hz as *mut u64 as *mut c_void,
+                std::mem::size_of::<u64>() as u32,
+                None,
+            )
+        }
+        .map_err(|e| CounterHzError::Hypervisor(e.into()))?;
+        std::num::NonZeroU64::new(hz).ok_or(CounterHzError::Zero)
     }
 
     fn regs(&self) -> std::result::Result<CommonRegisters, RegisterError> {

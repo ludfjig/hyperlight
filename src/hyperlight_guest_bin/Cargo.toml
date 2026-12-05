@@ -16,7 +16,6 @@ and third-party code used by our C-API needed to build a native hyperlight-guest
 default = ["libc", "macros"]
 streams = ["hyperlight-guest/streams"]
 libc = ["dep:hyperlight-libc"] # compile libc from picolibc
-trace_guest = ["hyperlight-guest/trace_guest", "hyperlight-guest-tracing/trace"]
 mem_profile = ["hyperlight-common/mem_profile"]
 macros = ["dep:hyperlight-guest-macro", "dep:linkme"]
 
@@ -27,7 +26,6 @@ hyperlight-guest-tracing = { workspace = true, default-features = false }
 hyperlight-guest-macro = { workspace = true, default-features = false, optional = true }
 hyperlight-libc = { workspace = true, default-features = false, optional = true }
 talc = { version = "5.1.1", default-features = false }
-log = { version = "0.4", default-features = false }
 linkme = { version = "0.3.36", optional = true }
 spin = "0.12.0"
 tracing = { version = "0.1.44", default-features = false, features = ["attributes"] }

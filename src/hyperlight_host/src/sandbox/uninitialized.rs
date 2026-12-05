@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use tracing::{Span, instrument};
-use tracing_core::LevelFilter;
 
 use super::host_funcs::FunctionRegistry;
 use super::snapshot::Snapshot;
@@ -224,14 +223,6 @@ impl UninitializedSandbox {
     /// that don't overlap the primary shared memory slot.
     pub fn shared_mem_size(&self) -> usize {
         self.mgr.shared_mem.gpa_span_len()
-    }
-
-    /// Sets the maximum log level for guest code execution.
-    ///
-    /// If not set, the log level is determined by the `RUST_LOG` environment variable,
-    /// defaulting to [`LevelFilter::ERROR`] if unset.
-    pub fn set_max_guest_log_level(&mut self, log_level: LevelFilter) {
-        self.config.set_max_guest_log_level(log_level);
     }
 
     /// Registers a host function that the guest can call.

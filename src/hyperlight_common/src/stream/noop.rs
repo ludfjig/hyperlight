@@ -25,6 +25,11 @@ impl NoopMux {
         false
     }
 
+    /// A call-only peer never has stream records to send.
+    pub fn has_pending_records(&self) -> bool {
+        false
+    }
+
     /// A call-only peer has no activity to report.
     pub fn status(&self) -> StatusFlags {
         StatusFlags::empty()

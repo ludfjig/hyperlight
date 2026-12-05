@@ -665,7 +665,7 @@ fn retained_host_replies_leave_lower_slots_for_streams() {
         builder
             .guest_to_host_pool_pages(2)
             .guest_to_host_buffer_size(4096)
-            .guest_log_level(tracing_core::LevelFilter::OFF)
+            .guest_tracing_level(tracing_core::LevelFilter::OFF)
             .host_function("HostEchoByteChunks", |_: Vec<Bytes>| {
                 vec![Bytes::from_static(b"retained")]
             })

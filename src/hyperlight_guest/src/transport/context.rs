@@ -115,6 +115,8 @@ pub struct GuestContext {
     mux: Mux,
     /// Reusable control storage for outgoing messages.
     encode_buffer: Vec<u8>,
+    /// Deferred guest tracing output the host has not read yet holds descriptors.
+    deferred_tracing: bool,
 }
 
 impl GuestContext {
@@ -169,6 +171,7 @@ impl GuestContext {
             next_cid: 1,
             mux: Mux::new(Side::Guest, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
+            deferred_tracing: false,
         };
 
         ctx.prefill_h2g()?;
@@ -179,6 +182,10 @@ impl GuestContext {
     ///
     /// Slot-aligned external values use a separate readable region. The same
     /// chain carries bounded writable buffers for the response.
+    ///
+    /// Guest tracing output still in the `hyperlight-guest-tracing` buffer is not
+    /// sent first. `hyperlight_guest_bin::host_comm::call_host_function`
+    /// flushes it, so it reaches the host before the host function runs.
     ///
     /// # Errors
     ///
@@ -205,6 +212,11 @@ impl GuestContext {
             .with_context(|| "failed to encode host function call")?;
 
         let reply_cap = ReplyCapacity::for_return_type(return_type);
+        // A reply sized to the free queue must not lose space to deferred
+        // output, so the host reads that output first.
+        if matches!(reply_cap, ReplyCapacity::Available) && self.deferred_tracing {
+            Self::drain_deferred_tracing(&mut self.g2h_producer, &mut self.deferred_tracing)?;
+        }
 
         // Submit once more after forcing the host to drain on backpressure.
         let mut res = Self::try_send(&mut self.g2h_producer, &message, reply_cap);
@@ -227,6 +239,8 @@ impl GuestContext {
             Err(error) if retried => bail!("G2H call retry: {error}"),
             Err(error) => bail!("G2H call: {error}"),
         };
+        // The host reads queued output before it handles the request.
+        self.deferred_tracing = false;
 
         // Poll completions, skipping earlier one-way acknowledgements until
         // the request reply is available.
@@ -261,6 +275,8 @@ impl GuestContext {
         self.g2h_producer
             .reclaim()
             .with_context(|| "G2H completion reclaim failed")?;
+        // The host read all output before this call started.
+        self.deferred_tracing = false;
 
         let Some((header, payload)) = self.recv_h2g_message()? else {
             return Ok(DispatchAction::Progress);
@@ -358,6 +374,7 @@ impl GuestContext {
     /// buffers.
     pub fn send_h2g_result(&mut self, cid: u32, result: FunctionCallResult) -> Result<()> {
         self.g2h_producer.reclaim()?;
+        self.make_room_for_streams()?;
 
         if let Some(message) = self.send_result(cid, result)? {
             let error =
@@ -390,7 +407,13 @@ impl GuestContext {
         let prod = &mut self.g2h_producer;
         let reserved = usize::from(moves_reader);
 
-        let chain = Self::build_g2h_chain(prod, &encoded, reserved, ReplyCapacity::None);
+        let mut chain = Self::build_g2h_chain(prod, &encoded, reserved, ReplyCapacity::None);
+        // Deferred output can hold the space the result needs. A backpressure
+        // exit makes the host read it.
+        if self.deferred_tracing && matches!(&chain, Err(error) if error.is_transient()) {
+            Self::drain_deferred_tracing(prod, &mut self.deferred_tracing)?;
+            chain = Self::build_g2h_chain(prod, &encoded, reserved, ReplyCapacity::None);
+        }
         drop(encoded);
 
         let res = match chain {
@@ -400,8 +423,15 @@ impl GuestContext {
                 // or wake a guest task, so check room and STATUS after they drop.
                 drop(pending);
 
-                let full = chain.desc_count() == prod.num_free() || prod.pool().num_free() == 0;
+                let is_full = |prod: &G2hProducer| {
+                    chain.desc_count() == prod.num_free() || prod.pool().num_free() == 0
+                };
                 let maybe_status = PendingMessage::new_status(&mut self.mux, task::status());
+                let mut full = is_full(prod);
+                if full && maybe_status.is_some() && self.deferred_tracing {
+                    Self::drain_deferred_tracing(prod, &mut self.deferred_tracing)?;
+                    full = is_full(prod);
+                }
 
                 if full && maybe_status.is_some() {
                     Err(VirtqError::Backpressure)
@@ -424,6 +454,19 @@ impl GuestContext {
         }
     }
 
+    /// Makes the host read published deferred output and frees its descriptors.
+    fn drain_deferred_tracing(
+        producer: &mut G2hProducer,
+        deferred_tracing: &mut bool,
+    ) -> Result<()> {
+        producer.notify_backpressure();
+        producer
+            .reclaim()
+            .with_context(|| "G2H tracing reclaim failed")?;
+        *deferred_tracing = false;
+        Ok(())
+    }
+
     /// Publish successful guest initialization at the startup halt.
     ///
     /// Fails while guest tasks or streams are live, since initialization publishes no STATUS for
@@ -433,6 +476,12 @@ impl GuestContext {
             task::status().is_empty() && !self.mux.has_live_streams(),
             "Initialization left live tasks or streams"
         );
+        // The host reads output only until initialization completes.
+        if self.deferred_tracing {
+            self.g2h_producer.notify_backpressure();
+            let _ = self.g2h_producer.reclaim();
+            self.deferred_tracing = false;
+        }
 
         let status = MailboxValue::InitComplete.raw();
         // SAFETY: Construction requires an exclusively owned, mapped mailbox.
@@ -447,6 +496,7 @@ impl GuestContext {
     /// The flush may fill G2H. STATUS then notifies the host to drain it and retries once.
     pub fn finish_progress_turn(&mut self) -> Result<()> {
         self.g2h_producer.reclaim()?;
+        self.make_room_for_streams()?;
         self.flush_streams(0)?;
         self.publish_status(true)?;
         self.prefill_h2g()
@@ -510,6 +560,7 @@ impl GuestContext {
             if let Err(err) = producer.reclaim() {
                 bail!("G2H status reclaim: {err}");
             }
+            self.deferred_tracing = false;
 
             res = Self::try_send_deferred(producer, &encoded, 0, ReplyCapacity::None);
         }
@@ -558,17 +609,104 @@ impl GuestContext {
         self.generation = generation;
     }
 
-    /// Send a log message via the G2H queue.
+    /// Send a batch of guest tracing records via the G2H queue.
     ///
-    /// Current notification policy exits to the host for every log.
+    /// With `deferred`, the guest does not exit. The host reads the batch at
+    /// the next exit, such as a host function call or the halt. If the queue
+    /// is full, the guest exits so the host can drain it.
     ///
     /// # Errors
     ///
     /// Returns an error when the message cannot be framed or submitted.
-    pub fn emit_log(&mut self, log_data: &[u8]) -> Result<()> {
-        let message = EncodedMessage::new(MsgKind::Log, 0, log_data, ExternalValues::new())
+    pub fn send_tracing(&mut self, batch: &[u8], deferred: bool) -> Result<()> {
+        let message = EncodedMessage::new(MsgKind::Tracing, 0, batch, ExternalValues::new())
             .context("G2H message length overflow")?;
-        self.send_g2h_oneshot(&message)
+        if deferred {
+            match Self::build_tracing_chain(&self.g2h_producer, &message)
+                .and_then(|chain| Self::submit_deferred(&mut self.g2h_producer, chain))
+            {
+                Ok(_) => {
+                    self.deferred_tracing = true;
+                    return Ok(());
+                }
+                // A failed submit can still publish the batch, so only a full
+                // queue is retried.
+                Err(error) if !error.is_transient() => bail!("G2H tracing: {error}"),
+                Err(_) => {}
+            }
+        }
+        if let Err(error) = self.send_tracing_now(&message) {
+            bail!("G2H tracing: {error}");
+        }
+        self.deferred_tracing = false;
+        // The host completed the batch during the exit. Free its descriptors
+        // now, so a following host call can use the whole queue for its reply.
+        // A reclaim error resurfaces at the next transport operation.
+        let _ = self.g2h_producer.reclaim();
+        Ok(())
+    }
+
+    /// Sends a tracing message with an exit, after one more exit that frees
+    /// completed entries when the queue is full.
+    fn send_tracing_now(&mut self, message: &EncodedMessage<'_>) -> result::Result<(), VirtqError> {
+        let producer = &mut self.g2h_producer;
+        match Self::build_tracing_chain(producer, message).and_then(|chain| producer.submit(chain))
+        {
+            Err(error) if error.is_transient() => {
+                producer.notify_backpressure();
+                producer.reclaim()?;
+                let chain = Self::build_tracing_chain(producer, message)?;
+                producer.submit(chain).map(|_| ())
+            }
+            result => result.map(|_| ()),
+        }
+    }
+
+    /// Builds a tracing chain. Held host replies can take every slot large
+    /// enough for the whole batch, so a batch that does not fit is spread over
+    /// smaller regions that fit the free slots.
+    fn build_tracing_chain(
+        producer: &G2hProducer,
+        message: &EncodedMessage<'_>,
+    ) -> result::Result<SendChain<GuestMemOps>, VirtqError> {
+        let error = match Self::build_g2h_chain(producer, message, 0, ReplyCapacity::None) {
+            Err(error) if error.is_transient() => error,
+            result => return result,
+        };
+        let Some(region) = producer
+            .pool()
+            .max_free_slot_size()
+            .filter(|&size| size < message.total_len())
+        else {
+            return Err(error);
+        };
+        let mut builder = producer.chain();
+        let mut left = message.total_len();
+        while left > 0 {
+            let len = left.min(region);
+            builder = builder.readable(len);
+            left -= len;
+        }
+        let mut chain = builder.build()?;
+        for chunk in message.chunks() {
+            chain.write_all(chunk)?;
+        }
+        Ok(chain)
+    }
+
+    /// Makes the host read deferred output when stream records wait and no
+    /// upper slot is free, so the records are not cut to fit lower slots.
+    ///
+    /// Call it before a turn publishes its Response, since the host-call
+    /// reader rejects a Response.
+    fn make_room_for_streams(&mut self) -> Result<()> {
+        if self.deferred_tracing
+            && self.mux.has_pending_records()
+            && self.g2h_producer.pool().num_free_upper() == 0
+        {
+            Self::drain_deferred_tracing(&mut self.g2h_producer, &mut self.deferred_tracing)?;
+        }
+        Ok(())
     }
 
     /// Publish one writable H2G chain for each currently free slot.
@@ -593,30 +731,6 @@ impl GuestContext {
                 }
                 Err(error) => bail!("H2G prefill submit: {error}"),
             }
-        }
-    }
-
-    /// Submit a one-way G2H message without polling its acknowledgement.
-    ///
-    /// Completed acknowledgements remain available for normal polling or
-    /// reclamation when later submissions encounter backpressure.
-    fn send_g2h_oneshot(&mut self, message: &EncodedMessage<'_>) -> Result<()> {
-        match Self::try_send(&mut self.g2h_producer, message, ReplyCapacity::None) {
-            Ok(_) => Ok(()),
-            Err(error) if error.is_transient() => {
-                // VM exit so host drains and completes G2H entries.
-                self.g2h_producer.notify_backpressure();
-
-                if let Err(error) = self.g2h_producer.reclaim() {
-                    bail!("G2H one-way reclaim: {error}");
-                }
-
-                match Self::try_send(&mut self.g2h_producer, message, ReplyCapacity::None) {
-                    Ok(_) => Ok(()),
-                    Err(error) => bail!("G2H one-way retry: {error}"),
-                }
-            }
-            Err(error) => bail!("G2H one-way message: {error}"),
         }
     }
 

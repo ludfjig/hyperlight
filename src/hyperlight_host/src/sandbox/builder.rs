@@ -11,8 +11,6 @@ use tracing_core::LevelFilter;
 use crate::func::HostFunction;
 use crate::mem::memory_region::MemoryRegion;
 use crate::sandbox::MemoryResetStrategy;
-#[allow(deprecated)]
-use crate::sandbox::SandboxConfiguration;
 #[cfg(gdb)]
 use crate::sandbox::config::DebugInfo;
 #[cfg(target_arch = "x86_64")]
@@ -20,6 +18,8 @@ use crate::sandbox::config::GuestMsrError;
 use crate::sandbox::config::{QueueConfig, defaults};
 use crate::sandbox::host_funcs::FunctionEntry;
 use crate::sandbox::snapshot::Snapshot;
+#[allow(deprecated)]
+use crate::sandbox::{GuestTracingDelivery, SandboxConfiguration};
 #[allow(deprecated)]
 use crate::{GuestBinary, HostFunctions, Result, Sandbox, UninitializedSandbox};
 
@@ -93,7 +93,6 @@ pub struct SandboxBuilder {
     host_funcs: HostFunctions,
     mapped_file_cow: Vec<(std::path::PathBuf, u64)>,
     mapped_memory_regions: Vec<MemoryRegion>,
-    guest_log_level: Option<LevelFilter>,
 }
 
 impl SandboxBuilder {
@@ -127,7 +126,6 @@ impl SandboxBuilder {
             host_funcs: HostFunctions::default(),
             mapped_file_cow: Vec::new(),
             mapped_memory_regions: Vec::new(),
-            guest_log_level: None,
         }
     }
 
@@ -154,11 +152,10 @@ impl SandboxBuilder {
     pub fn build(self) -> Result<Sandbox> {
         let Self {
             source,
-            mut cfg,
+            cfg,
             host_funcs,
             mapped_file_cow,
             mapped_memory_regions,
-            guest_log_level,
         } = self;
 
         let mut sandbox = match source {
@@ -171,17 +168,9 @@ impl SandboxBuilder {
                     uninitialized_sandbox.map_file_cow(&path, guest_base)?;
                 }
 
-                if let Some(log_level) = guest_log_level {
-                    uninitialized_sandbox.set_max_guest_log_level(log_level);
-                }
-
                 uninitialized_sandbox.evolve()?
             }
             Source::Snapshot(snapshot) => {
-                if let Some(log_level) = guest_log_level {
-                    cfg.set_max_guest_log_level(log_level);
-                }
-
                 let mut sandbox = Sandbox::from_snapshot(snapshot, host_funcs, Some(cfg))?;
 
                 for (path, guest_base) in mapped_file_cow {
@@ -249,21 +238,35 @@ impl SandboxBuilder {
         self
     }
 
-    /// Sets the maximum log level for guest code execution.
+    /// Sets the most verbose guest events and spans the sandbox sends.
     ///
-    /// If not set, the log level is determined by the `RUST_LOG` environment variable,
-    /// defaulting to [`LevelFilter::ERROR`] if unset.
-    ///
-    /// When building from a snapshot, this overrides the level captured in the
-    /// snapshot for subsequent guest calls.
-    pub fn guest_log_level(mut self, level: LevelFilter) -> Self {
-        self.guest_log_level = Some(level);
+    /// Guest tracing output is off when unset. A `tracing` subscriber filters it
+    /// further.
+    pub fn guest_tracing_level(mut self, level: LevelFilter) -> Self {
+        self.cfg.set_guest_tracing_level(level);
         self
     }
 
-    /// The maximum log level for guest code execution, or `None` if not set.
-    pub fn get_guest_log_level(&self) -> Option<LevelFilter> {
-        self.guest_log_level
+    /// Sets when the guest sends its tracing output. The default is
+    /// [`GuestTracingDelivery::FlushWhenFull`].
+    pub fn guest_tracing_delivery(mut self, delivery: GuestTracingDelivery) -> Self {
+        self.cfg.set_guest_tracing_delivery(delivery);
+        self
+    }
+
+    /// Sets the size of the guest tracing buffer in bytes.
+    ///
+    /// A larger buffer means fewer VM exits for busy guests. The size is
+    /// limited to fit one guest-to-host buffer. The default fits one 4 KiB
+    /// buffer.
+    pub fn guest_tracing_buffer_size(mut self, size: usize) -> Self {
+        self.cfg.set_guest_tracing_buffer_size(size);
+        self
+    }
+
+    /// The most verbose guest tracing level, or `None` if not set.
+    pub fn get_guest_tracing_level(&self) -> Option<LevelFilter> {
+        self.cfg.get_guest_tracing_level()
     }
 }
 
@@ -783,14 +786,14 @@ mod tests {
     }
 
     #[test]
-    fn build_from_snapshot_accepts_guest_log_level() {
+    fn build_from_snapshot_accepts_guest_tracing_level() {
         let path = simple_guest_as_string().unwrap();
         let mut sandbox = SandboxBuilder::from_file(path).build().unwrap();
         let snapshot = sandbox.snapshot().unwrap();
 
         assert!(
             SandboxBuilder::from_snapshot(snapshot)
-                .guest_log_level(LevelFilter::INFO)
+                .guest_tracing_level(LevelFilter::INFO)
                 .build()
                 .is_ok()
         );

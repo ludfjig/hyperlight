@@ -70,7 +70,9 @@ fn main() -> hyperlight_host::Result<()> {
     // Only enable logging if the user explicitly sets RUST_LOG; keep
     // the example output clean by default.
     if std::env::var_os("RUST_LOG").is_some() {
-        env_logger::init();
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
     }
 
     let guest_path = hyperlight_testing::simple_guest_as_pathbuf();

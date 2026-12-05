@@ -9,11 +9,10 @@ use core::fmt::Write;
 
 use arch::dispatch::dispatch_function;
 use guest_function::register::GuestFunctionRegister;
-use guest_logger::init_logger;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-use hyperlight_common::log_level::{GUEST_LOG_FILTER_UPDATE_PENDING, GuestLogFilter};
 #[cfg(feature = "mem_profile")]
 use hyperlight_common::outb::OutBAction;
+use hyperlight_common::trace::GuestTracingConfig;
 use hyperlight_guest::exit::write_abort;
 use hyperlight_guest::layout::{HEAP_GVA_END, HEAP_GVA_START};
 use talc::TalcLock;
@@ -31,7 +30,6 @@ pub mod guest_function {
 }
 
 pub mod error;
-pub mod guest_logger;
 pub mod host_comm;
 pub mod memory;
 pub mod paging;
@@ -169,6 +167,7 @@ impl core::fmt::Write for HyperlightAbortWriter {
 
 #[inline(always)]
 fn _panic_handler(info: &core::panic::PanicInfo) -> ! {
+    hyperlight_guest_tracing::flush_on_abort();
     let mut w = HyperlightAbortWriter;
 
     // begin abort sequence by writing the error code
@@ -211,30 +210,38 @@ pub(crate) fn refresh_libc_rng() {
     }
 }
 
-pub(crate) fn refresh_guest_log_level() {
-    let level_ptr = hyperlight_guest::layout::guest_log_level_gva();
+pub(crate) fn refresh_guest_tracing_config() {
+    let config_ptr = hyperlight_guest::layout::guest_tracing_config_gva();
     // SAFETY: The host maps this aligned u64 scratch slot for the guest's
     // lifetime and writes it only while the guest is stopped.
-    let request = unsafe { level_ptr.read_volatile() };
-    if request & GUEST_LOG_FILTER_UPDATE_PENDING == 0 {
+    let request = unsafe { config_ptr.read_volatile() };
+    if request & GuestTracingConfig::UPDATE_PENDING == 0 {
         return;
     }
 
-    let Ok(filter) = GuestLogFilter::try_from(request & !GUEST_LOG_FILTER_UPDATE_PENDING) else {
-        // SAFETY: The scratch slot has the validity and exclusivity described above.
-        unsafe { level_ptr.write_volatile(0) };
-        return;
-    };
-
-    log::set_max_level(filter.into());
-    #[cfg(feature = "trace_guest")]
-    hyperlight_guest_tracing::update_guest_tracing(
-        hyperlight_guest_tracing::invariant_tsc::read_tsc(),
-        filter.into(),
-    );
+    if let Ok(config) = GuestTracingConfig::try_from(request & !GuestTracingConfig::UPDATE_PENDING)
+    {
+        hyperlight_guest_tracing::set_config(config);
+    }
 
     // SAFETY: The scratch slot has the validity and exclusivity described above.
-    unsafe { level_ptr.write_volatile(0) };
+    unsafe { config_ptr.write_volatile(0) };
+}
+
+/// Whether the heap lock is free, so an abort path can flush without
+/// deadlocking on it.
+fn heap_is_free() -> bool {
+    #[cfg(not(all(feature = "mem_profile", target_arch = "x86_64")))]
+    let heap_allocator = &HEAP_ALLOCATOR;
+    #[cfg(all(feature = "mem_profile", target_arch = "x86_64"))]
+    let heap_allocator = &HEAP_ALLOCATOR.0;
+    heap_allocator.try_lock().is_some()
+}
+
+/// Sends one batch of guest tracing output to the host.
+fn send_tracing(batch: &[u8], deferred: bool) -> bool {
+    hyperlight_guest::transport::try_with_ctx(|ctx| ctx.send_tracing(batch, deferred).is_ok())
+        .unwrap_or(false)
 }
 
 #[tracing::instrument(skip_all, parent = tracing::Span::current(), level= "Trace")]
@@ -251,7 +258,7 @@ core::arch::global_asm!(
 /// Architecture-nonspecific initialisation: set up the heap,
 /// coordinate some addresses and configuration with the host, and run
 /// user initialisation
-pub(crate) extern "C" fn generic_init(_seed: u64, ops: u64, max_log_level: u64) -> u64 {
+pub(crate) extern "C" fn generic_init(_seed: u64, ops: u64, tracing_config: u64) -> u64 {
     unsafe {
         #[cfg(not(all(feature = "mem_profile", target_arch = "x86_64")))]
         let heap_allocator = &HEAP_ALLOCATOR;
@@ -270,10 +277,6 @@ pub(crate) extern "C" fn generic_init(_seed: u64, ops: u64, max_log_level: u64) 
             .expect("Failed to claim guest heap");
     }
 
-    // Save the guest start TSC for tracing
-    #[cfg(feature = "trace_guest")]
-    let guest_start_tsc = hyperlight_guest_tracing::invariant_tsc::read_tsc();
-
     #[cfg(feature = "libc")]
     unsafe {
         srand(_seed as u32);
@@ -286,26 +289,11 @@ pub(crate) extern "C" fn generic_init(_seed: u64, ops: u64, max_log_level: u64) 
     // Prepare transport before logging or guest initialization code can use it.
     transport::initialize();
 
-    // set up the logger
-    let guest_log_level_filter =
-        GuestLogFilter::try_from(max_log_level).expect("Invalid log level");
-    init_logger(guest_log_level_filter.into());
-
-    // It is important that all the tracing events are produced after the tracing is initialized.
-    #[cfg(feature = "trace_guest")]
-    if guest_log_level_filter != GuestLogFilter::Off {
-        hyperlight_guest_tracing::init_guest_tracing(
-            guest_start_tsc,
-            guest_log_level_filter.into(),
-        );
-    }
-
-    // Open a span to partly capture the initialization of the guest.
-    // This is done here because the tracing subscriber is initialized and the guest is in a
-    // well-known state
-    #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
-    let entered = hyperlight_guest_tracing::is_trace_enabled()
-        .then(|| tracing::span!(tracing::Level::INFO, "generic_init").entered());
+    let tracing_config =
+        GuestTracingConfig::try_from(tracing_config).unwrap_or(GuestTracingConfig::OFF);
+    hyperlight_guest_tracing::set_abort_guard(heap_is_free);
+    hyperlight_guest_tracing::init(tracing_config, send_tracing);
+    hyperlight_guest_tracing::call_start();
 
     #[cfg(feature = "macros")]
     for registration in __private::GUEST_FUNCTION_INIT {
@@ -316,22 +304,7 @@ pub(crate) extern "C" fn generic_init(_seed: u64, ops: u64, max_log_level: u64) 
         hyperlight_main();
     }
 
-    // All this tracing logic shall be done right before the call to `hlt` which is done after this
-    // function returns
-    #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
-    {
-        // NOTE: This is necessary to avoid closing the span twice. Flush closes all the open
-        // spans, when preparing to close a guest function call context.
-        // It is not mandatory, though, but avoids a warning on the host that alerts a spans
-        // that has not been opened but is being closed.
-        if let Some(entered) = entered {
-            entered.exit();
-        }
-
-        // Ensure that any tracing output from the initialisation phase is
-        // flushed to the host, if necessary.
-        hyperlight_guest_tracing::flush();
-    }
+    hyperlight_guest_tracing::flush();
 
     hyperlight_guest::transport::complete_initialization()
         .expect("failed to complete initialization");

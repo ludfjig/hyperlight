@@ -10,13 +10,11 @@ mod aarch64;
 #[cfg(all(test, not(gdb)))]
 pub(crate) mod test_support;
 
+use std::cell::OnceCell;
 #[cfg(gdb)]
 use std::collections::HashMap;
-use std::str::FromStr;
-use std::sync::{Arc, Mutex};
-
-use hyperlight_common::log_level::GuestLogFilter;
-use tracing_core::LevelFilter;
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, Once};
 
 use crate::HyperlightError;
 #[cfg(gdb)]
@@ -44,69 +42,6 @@ use crate::sandbox::outb::{HandleOutbError, handle_outb};
 use crate::sandbox::snapshot::{NextAction, SnapshotMemoryBacking};
 #[cfg(feature = "mem_profile")]
 use crate::sandbox::trace::MemTraceInfo;
-
-/// Get the logging level filter to pass to the guest entrypoint
-///
-/// The guest entrypoint uses this to determine the maximum log level to enable for the guest.
-/// The `RUST_LOG` environment variable is expected to be in the format of comma-separated
-/// key-value pairs, where the key is a log target (e.g., "hyperlight_guest_bin") and the value is
-/// a log level (e.g., "debug").
-///
-/// NOTE: This prioritizes the log level for the targets containing "hyperlight_guest" string, then
-/// "hyperlight_host", and then general log level. If none of these targets are found, it
-/// defaults to "error".
-fn get_max_log_level_filter(rust_log: String) -> LevelFilter {
-    // This is done as the guest will produce logs based on the log level returned here
-    // producing those logs is expensive and we don't want to do it if the host is not
-    // going to process them
-    let level_str = rust_log
-        .split(',')
-        // Prioritize targets containing "hyperlight_guest"
-        .find_map(|part| {
-            let mut kv = part.splitn(2, '=');
-            match (kv.next(), kv.next()) {
-                (Some(k), Some(v)) if k.trim().contains("hyperlight_guest") => Some(v.trim()),
-                _ => None,
-            }
-        })
-        // Then check for "hyperlight_host"
-        .or_else(|| {
-            rust_log.split(',').find_map(|part| {
-                let mut kv = part.splitn(2, '=');
-                match (kv.next(), kv.next()) {
-                    (Some(k), Some(v)) if k.trim().contains("hyperlight_host") => Some(v.trim()),
-                    _ => None,
-                }
-            })
-        })
-        // Finally, check for general log level
-        .or_else(|| {
-            rust_log.split(',').find_map(|part| {
-                if part.contains("=") {
-                    None
-                } else {
-                    Some(part.trim())
-                }
-            })
-        })
-        .unwrap_or("");
-
-    tracing::info!("Determined guest log level: {}", level_str);
-
-    // If no value is found, default to Error
-    LevelFilter::from_str(level_str).unwrap_or(LevelFilter::ERROR)
-}
-
-/// Converts a given [`Option<LevelFilter>`] to a `u64` value to be passed to the guest entrypoint
-/// If the provided filter is `None`, it uses the `RUST_LOG` environment variable to determine the
-/// maximum log level filter for the guest and converts it to a `u64` value.
-pub(super) fn get_guest_log_filter(guest_max_log_level: Option<LevelFilter>) -> u64 {
-    let guest_log_level_filter = match guest_max_log_level {
-        Some(level) => level,
-        None => get_max_log_level_filter(std::env::var("RUST_LOG").unwrap_or_default()),
-    };
-    GuestLogFilter::from(guest_log_level_filter).into()
-}
 
 /// DispatchGuestCall error
 #[derive(Debug, thiserror::Error)]
@@ -188,9 +123,6 @@ pub enum RunVmError {
     ExecutionCancelledByHost,
     #[error("Failed to access page: {0}")]
     PageTableAccess(AccessPageTableError),
-    #[cfg(feature = "trace_guest")]
-    #[error("Failed to get registers: {0}")]
-    GetRegs(RegisterError),
     #[error("IO handling error: {0}")]
     HandleIo(#[from] HandleIoError),
     #[error(
@@ -386,6 +318,8 @@ pub(crate) struct HyperlightVm {
     #[cfg(target_arch = "aarch64")]
     pub(self) vm_can_reset_vcpu: bool,
     pub(super) pending_tlb_flush: bool,
+    /// Guest counter rate, read on the first traced call.
+    pub(super) counter_hz: OnceCell<Option<NonZeroU64>>,
 
     #[cfg(gdb)]
     pub(super) gdb_conn: Option<DebugCommChannel<DebugResponse, DebugMsg>>,
@@ -408,6 +342,23 @@ pub(crate) struct HyperlightVm {
 }
 
 impl HyperlightVm {
+    /// Rate of the counter the guest reads for timestamps. Read once per VM,
+    /// since restore keeps the rate. The first failure in the process logs
+    /// a warning.
+    pub(crate) fn counter_hz(&self) -> Option<NonZeroU64> {
+        *self.counter_hz.get_or_init(|| {
+            self.vm
+                .counter_hz()
+                .inspect_err(|error| {
+                    static WARNED: Once = Once::new();
+                    WARNED.call_once(|| {
+                        tracing::warn!("Guest tracing output has no guest times: {error}");
+                    });
+                })
+                .ok()
+        })
+    }
+
     /// Returns an unused hypervisor memory slot.
     fn allocate_slot(&mut self) -> u32 {
         if let Some(slot) = self.freed_slots.pop() {
@@ -627,10 +578,6 @@ impl HyperlightVm {
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
         host_funcs: &Arc<Mutex<FunctionRegistry>>,
     ) -> std::result::Result<(), RunVmError> {
-        // Keeps the trace context and open spans
-        #[cfg(feature = "trace_guest")]
-        let mut tc = crate::sandbox::trace::TraceContext::new();
-
         let mut entered = false;
 
         let result = loop {
@@ -653,36 +600,7 @@ impl HyperlightVm {
                 // If kill() is called and ran to completion BEFORE this line executes:
                 //    - Will still do a VM entry, but signals will be sent until VM exits
                 entered = true;
-                let result = self.vm.run_vcpu(
-                    #[cfg(feature = "trace_guest")]
-                    &mut tc,
-                );
-
-                // End current host trace by closing the current span that captures traces
-                // happening when a guest exits and re-enters.
-                #[cfg(feature = "trace_guest")]
-                {
-                    tc.end_host_trace();
-                    // The guest reports trace batches only on OUT exits. Other exits
-                    // can hold stale registers and must not be checked.
-                    if let Ok(VmExit::IoOut(..)) = &result {
-                        let regs = self.vm.regs().map_err(RunVmError::GetRegs)?;
-
-                        if tc.has_trace_data(&regs) {
-                            let root_pt =
-                                self.get_root_pt().map_err(RunVmError::PageTableAccess)?;
-
-                            // If something goes wrong with parsing the trace data, we log the error and
-                            // continue execution instead of returning an error since this is not critical
-                            // to correct execution of the guest
-                            tc.handle_trace(&regs, mem_mgr, root_pt)
-                                .unwrap_or_else(|e| {
-                                    tracing::error!("Cannot handle trace data: {}", e);
-                                });
-                        }
-                    }
-                }
-                result
+                self.vm.run_vcpu()
             };
 
             // ===== KILL() TIMING POINT 4: Before clear_running() =====

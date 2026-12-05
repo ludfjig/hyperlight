@@ -10,12 +10,16 @@ use crate::hypervisor::regs::{
     CommonDebugRegs, CommonFpu, CommonRegisters, CommonSpecialRegisters,
 };
 #[cfg(target_arch = "x86_64")]
+use crate::hypervisor::virtual_machine::CounterHzError;
+#[cfg(target_arch = "x86_64")]
 use crate::hypervisor::virtual_machine::CreateVmError;
 use crate::hypervisor::virtual_machine::{HypervisorError, VirtualMachine};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VmOperation {
     RunVcpu,
+    #[cfg(target_arch = "x86_64")]
+    CounterHz,
     Map(MemoryRegionType),
     Unmap(MemoryRegionType),
     #[cfg(target_arch = "x86_64")]
@@ -125,18 +129,20 @@ impl VirtualMachine for FaultInjectingVirtualMachine {
         self.inner_mut().unmap_memory(region)
     }
 
-    fn run_vcpu(
-        &mut self,
-        #[cfg(feature = "trace_guest")] tc: &mut crate::sandbox::trace::TraceContext,
-    ) -> std::result::Result<VmExit, RunVcpuError> {
+    fn run_vcpu(&mut self) -> std::result::Result<VmExit, RunVcpuError> {
         if self.should_fail(VmOperation::RunVcpu) {
             return Err(RunVcpuError::Unknown(Self::injected_error()));
         }
 
-        self.inner_mut().run_vcpu(
-            #[cfg(feature = "trace_guest")]
-            tc,
-        )
+        self.inner_mut().run_vcpu()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn counter_hz(&self) -> std::result::Result<std::num::NonZeroU64, CounterHzError> {
+        if self.should_fail(VmOperation::CounterHz) {
+            return Err(CounterHzError::Hypervisor(Self::injected_error()));
+        }
+        self.inner().counter_hz()
     }
 
     fn regs(&self) -> std::result::Result<CommonRegisters, RegisterError> {

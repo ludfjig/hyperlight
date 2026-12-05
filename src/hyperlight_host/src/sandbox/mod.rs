@@ -33,8 +33,8 @@ pub mod snapshot;
 /// Trait used by the macros to paper over the differences between hyperlight and hyperlight-wasm
 mod callable;
 
-/// Module for tracing guest execution
-#[cfg(feature = "trace_guest")]
+/// Guest tracing output as host `tracing` events, and guest memory
+/// profiling.
 pub(crate) mod trace;
 
 /// Trait used by the macros to paper over the differences between hyperlight and hyperlight-wasm
@@ -45,12 +45,14 @@ pub use config::MemoryResetStrategy;
 pub use config::QueueConfig;
 /// Re-export for `SandboxConfiguration` type
 #[allow(deprecated)]
-pub use config::SandboxConfiguration;
+pub use config::{GuestTracingDelivery, SandboxConfiguration};
 /// Re-export for the deprecated `MultiUseSandbox` name
 #[allow(deprecated)]
 pub use initialized::MultiUseSandbox;
 /// Re-export for the `Sandbox` type
 pub use initialized::{PtRootFinder, Sandbox, SandboxStatus, SnapshotMemoryReader};
+/// Targets of guest tracing events.
+pub use trace::{GUEST_CALL_END_TARGET, GUEST_EVENT_TARGET, GUEST_SPAN_TARGET};
 /// Re-export for `GuestBinary` type
 pub use uninitialized::GuestBinary;
 /// Re-export for `UninitializedSandbox` type

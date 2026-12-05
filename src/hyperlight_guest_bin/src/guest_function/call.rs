@@ -28,7 +28,7 @@ fn guest_dispatch_function_default(function_call: FunctionCall) -> Result<Return
     bail!(ErrorCode::GuestFunctionNotFound => "No handler found for function call: {name:#?}");
 }
 
-#[instrument(skip_all, level = "Info")]
+#[instrument(skip_all, level = "Trace")]
 pub(crate) fn call_guest_function(function_call: FunctionCall) -> Result<ReturnValue> {
     // Validate this is a Guest Function Call
     if function_call.function_call_type() != FunctionCallType::Guest {
@@ -72,19 +72,8 @@ pub(crate) fn call_guest_function(function_call: FunctionCall) -> Result<ReturnV
 
 pub(crate) fn internal_dispatch_function() {
     transport::maybe_refresh();
-    crate::refresh_guest_log_level();
-
-    // Read the current TSC to report it to the host with the spans/events
-    // This helps calculating the timestamps relative to the guest call
-    #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
-    let entered = hyperlight_guest_tracing::is_trace_enabled().then(|| {
-        let guest_start_tsc = hyperlight_guest_tracing::invariant_tsc::read_tsc();
-        // Reset the trace state for the new guest function call with the new start TSC
-        // This clears any existing spans/events from previous calls ensuring a clean state
-        hyperlight_guest_tracing::new_call(guest_start_tsc);
-
-        tracing::span!(tracing::Level::INFO, "internal_dispatch_function").entered()
-    });
+    crate::refresh_guest_tracing_config();
+    hyperlight_guest_tracing::call_start();
 
     let dispatch = transport::with_ctx(|ctx| ctx.recv_h2g_dispatch())
         .expect("H2G dispatch deserialization failed");
@@ -103,24 +92,8 @@ pub(crate) fn internal_dispatch_function() {
     // A returned stream's first window can share the response's halt.
     hyperlight_guest::task::run_ready();
 
-    // All this tracing logic shall be done right before the call to `hlt` which is done after this
-    // function returns
-    #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
-    {
-        // This span captures the internal dispatch function only, without tracing internals.
-        // Close the span before flushing to ensure that the `flush` call is not included in the span
-        // NOTE: This is necessary to avoid closing the span twice. Flush closes all the open
-        // spans, when preparing to close a guest function call context.
-        // It is not mandatory, though, but avoids a warning on the host that alerts a spans
-        // that has not been opened but is being closed.
-        if let Some(entered) = entered {
-            entered.exit();
-        }
-
-        // Ensure that any tracing output during the call is flushed to
-        // the host, if necessary.
-        hyperlight_guest_tracing::flush();
-    }
+    // The host reads the batch with the result, after the guest halts.
+    hyperlight_guest_tracing::flush_deferred();
 
     match response {
         Some((cid, result)) => transport::with_ctx(|ctx| {

@@ -36,8 +36,6 @@ use crate::hypervisor::virtual_machine::{
 };
 use crate::hypervisor::wrappers::HandleWrapper;
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
-#[cfg(feature = "trace_guest")]
-use crate::sandbox::trace::TraceContext as SandboxTraceContext;
 
 // ============================================================================
 // ARM64 WHP FFI bindings
@@ -563,10 +561,7 @@ impl VirtualMachine for WhpVm {
         Ok(())
     }
 
-    fn run_vcpu(
-        &mut self,
-        #[cfg(feature = "trace_guest")] _tc: &mut SandboxTraceContext,
-    ) -> Result<VmExit, RunVcpuError> {
+    fn run_vcpu(&mut self) -> Result<VmExit, RunVcpuError> {
         use arm64_exit_reasons::*;
         let mut exit_context = Arm64ExitContext::default();
 

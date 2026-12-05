@@ -7,17 +7,16 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 readme.workspace = true
-description = """Provides the tracing functionality for the hyperlight guest."""
+description = """Sends hyperlight guest events and spans to the host."""
 
 [dependencies]
 hyperlight-common = { workspace = true, default-features = false }
 spin = "0.12.0"
-tracing = { version = "0.1.44", default-features = false, features = ["attributes"] }
 tracing-core = { version = "0.1.36", default-features = false }
+log = { version = "0.4", default-features = false }
 
 [lints]
 workspace = true
 
 [features]
 default = []
-trace = [ "hyperlight-common/trace_guest" ]

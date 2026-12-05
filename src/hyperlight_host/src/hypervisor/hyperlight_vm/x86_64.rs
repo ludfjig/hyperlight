@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use hyperlight_common::trace::GuestTracingConfig;
 use tracing::{Span, instrument};
-use tracing_core::LevelFilter;
 
 use super::*;
 use crate::hypervisor::InterruptHandleImpl;
@@ -122,6 +122,7 @@ impl HyperlightVm {
             mmap_regions: Vec::new(),
 
             pending_tlb_flush: false,
+            counter_hz: std::cell::OnceCell::new(),
 
             #[cfg(gdb)]
             gdb_conn,
@@ -172,7 +173,7 @@ impl HyperlightVm {
         seed: u64,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
         host_funcs: &Arc<Mutex<FunctionRegistry>>,
-        guest_max_log_level: Option<LevelFilter>,
+        tracing_config: GuestTracingConfig,
     ) -> std::result::Result<(), InitializeError> {
         let NextAction::Initialise(initialise) = self.next_action else {
             return Ok(());
@@ -191,7 +192,7 @@ impl HyperlightVm {
             // function args
             rdi: seed,
             rsi: self.page_size as u64,
-            rdx: get_guest_log_filter(guest_max_log_level),
+            rdx: u64::from(tracing_config),
             rflags: 1 << 1,
 
             ..Default::default()
@@ -1487,7 +1488,8 @@ mod tests {
 
         let host_funcs = Arc::new(Mutex::new(FunctionRegistry::default()));
 
-        vm.initialise(seed, &mut hshm, &host_funcs, None).unwrap();
+        vm.initialise(seed, &mut hshm, &host_funcs, GuestTracingConfig::OFF)
+            .unwrap();
 
         TestVmContext {
             vm,
@@ -2189,105 +2191,5 @@ mod tests {
 
             FxsaveTestContext { ctx, fxsave_offset }
         }
-    }
-
-    /// ========================================================================
-    /// Misc tests
-    /// ========================================================================
-    #[test]
-    fn test_get_max_log_level_filter_both_guest_and_host() {
-        let rust_log = "hyperlight_guest=trace,hyperlight_host=debug".to_string();
-        let filter = get_max_log_level_filter(rust_log);
-
-        assert_eq!(filter, LevelFilter::TRACE, "Max log level should be Trace");
-    }
-    #[test]
-    fn test_get_max_log_level_filter_only_guest() {
-        let rust_log = "hyperlight_guest=info".to_string();
-        let filter = get_max_log_level_filter(rust_log);
-
-        assert_eq!(filter, LevelFilter::INFO, "Max log level should be Info");
-    }
-    #[test]
-    fn test_get_max_log_level_filter_only_host() {
-        let rust_log = "hyperlight_host=debug".to_string();
-        let filter = get_max_log_level_filter(rust_log);
-
-        assert_eq!(filter, LevelFilter::DEBUG, "Max log level should be Debug");
-    }
-    #[test]
-    fn test_get_max_log_level_filter_only_general() {
-        let rust_log = "trace".to_string();
-        let filter = get_max_log_level_filter(rust_log);
-
-        assert_eq!(filter, LevelFilter::TRACE, "Max log level should be Trace");
-    }
-    #[test]
-    fn test_get_max_log_level_filter_complex_rust_log_00() {
-        let rust_log =
-            "error,hyperlight_guest=debug,hyperlight_host=info,hyperlight_guest_bin=trace"
-                .to_string();
-        let filter = get_max_log_level_filter(rust_log);
-
-        assert_eq!(filter, LevelFilter::DEBUG, "Max log level should be Debug");
-    }
-    #[test]
-    fn test_get_max_log_level_filter_complex_rust_log_01() {
-        let rust_log =
-            "error,hyperlight_host=info,hyperlight_guest=debug,hyperlight_guest_bin=trace"
-                .to_string();
-        let filter = get_max_log_level_filter(rust_log);
-
-        assert_eq!(filter, LevelFilter::DEBUG, "Max log level should be Debug");
-    }
-    #[test]
-    fn test_get_max_log_level_filter_complex_rust_log_02() {
-        let rust_log =
-            "hyperlight_host=info,error,hyperlight_guest=debug,hyperlight_guest_bin=trace"
-                .to_string();
-        let filter = get_max_log_level_filter(rust_log);
-
-        assert_eq!(filter, LevelFilter::DEBUG, "Max log level should be Debug");
-    }
-    #[test]
-    fn test_get_max_log_level_filter_general_and_others() {
-        let rust_log =
-            "trace,hyperlight_component_macro=debug,hyperlight_component_util=error".to_string();
-        let filter = get_max_log_level_filter(rust_log);
-
-        assert_eq!(filter, LevelFilter::TRACE, "Max log level should be Trace");
-    }
-    #[test]
-    fn test_get_max_log_level_filter_default() {
-        let rust_log = "hyperlight_common=debug,hyperlight_component_util=info".to_string();
-        let filter = get_max_log_level_filter(rust_log);
-
-        assert_eq!(
-            filter,
-            LevelFilter::ERROR,
-            "Max log level should default to Error"
-        );
-    }
-    #[test]
-    fn test_get_max_log_level_filter_invalid_rust_log() {
-        let rust_log = "this is an invalid rust log string".to_string();
-        let filter = get_max_log_level_filter(rust_log);
-
-        assert_eq!(
-            filter,
-            LevelFilter::ERROR,
-            "Max log level should default to Error"
-        );
-    }
-    #[test]
-    fn test_get_max_log_level_filter_empty_rust_log() {
-        let rust_log = "".to_string();
-        let filter = get_max_log_level_filter(rust_log);
-
-        assert_eq!(
-            filter,
-            LevelFilter::ERROR,
-            "Max log level should default to Error"
-        );
     }
 }

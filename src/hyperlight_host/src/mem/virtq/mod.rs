@@ -36,6 +36,36 @@ pub(crate) type G2hConsumer = VirtqConsumer<HostMemOps, HostNotifier>;
 /// Host-side H2G virtqueue consumer.
 pub(crate) type H2gConsumer = VirtqConsumer<HostMemOps, HostNotifier>;
 
+/// Completes one guest tracing message and passes its batch to `output`.
+///
+/// Fails only for broken queue framing. An unreadable batch is dropped and
+/// counted. A batch is copied only when `output` admits its size.
+pub(crate) fn consume_tracing(
+    consumer: &mut G2hConsumer,
+    mut message: RecvMessage,
+    reply: hyperlight_common::virtq::ReplyChain<HostMemOps>,
+    output: Option<&mut crate::sandbox::trace::CallTrace>,
+) -> anyhow::Result<()> {
+    if message.cid() != 0 {
+        anyhow::bail!("G2H tracing has a nonzero correlation ID");
+    }
+    if !matches!(reply, hyperlight_common::virtq::ReplyChain::Ack(_)) {
+        anyhow::bail!("G2H tracing has writable response buffers");
+    }
+    let len = message.control_len();
+    let output = output.and_then(|output| output.admit(len).then_some(output));
+    let batch = output.as_ref().map(|_| message.read_tracing());
+    consumer
+        .complete(message.into_chain(), reply)
+        .map_err(|error| anyhow::anyhow!("G2H tracing completion failed: {error}"))?;
+    match (batch, output) {
+        (Some(Ok(batch)), Some(output)) => output.handle_batch(&batch),
+        (Some(Err(_)), Some(output)) => output.count_unread(),
+        _ => {}
+    }
+    Ok(())
+}
+
 /// No-op notifier because the host completes work during the current VM exit.
 #[derive(Clone, Copy)]
 pub(crate) struct HostNotifier;

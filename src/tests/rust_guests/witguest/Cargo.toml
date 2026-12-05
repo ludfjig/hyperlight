@@ -12,5 +12,4 @@ spin = "0.12.0"
 
 [features]
 default = []
-trace_guest = ["hyperlight-guest-bin/trace_guest"]
 mem_profile = ["hyperlight-guest-bin/mem_profile"]

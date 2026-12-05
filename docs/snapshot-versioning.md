@@ -61,6 +61,12 @@ The mailbox reports initialization readiness.
 Snapshot capture runs on the host while the guest is stopped. Earlier snapshots
 must be regenerated.
 
+ABI 13 packs a `GuestTracingConfig`, with event and span levels, delivery and
+buffer size, into the guest entry argument and the scratch slot that held the
+log level. `MsgKind::Tracing` carries batches of guest tracing records and
+replaces `MsgKind::Log`. Guests must be rebuilt and earlier snapshots must be
+regenerated.
+
 The `OCI_LAYOUT_VERSION` constant is pinned by the OCI image-layout
 spec at `1.0.0`.
 
@@ -102,7 +108,8 @@ architecture-specific SHA-256 hashes.
 Wire format tests in
 [src/hyperlight_common/src/flatbuffer_wrappers/abi_tests.rs](../src/hyperlight_common/src/flatbuffer_wrappers/abi_tests.rs)
 pin the encoded bytes of every host-guest message: the message header,
-function calls and results, guest logs and trace events. Snapshots
+function calls and results, guest tracing records, and the packed
+`GuestTracingConfig`. Snapshots
 contain guest code built against these encodings.
 
 The snapshot golden verify test
